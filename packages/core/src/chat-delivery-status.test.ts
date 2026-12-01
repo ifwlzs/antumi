@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chatDeliveryStatus } from './chat-delivery-status'
+import { canRestoreChatQueueEntry, chatDeliveryStatus, chatSendAttempt } from './chat-delivery-status'
 import type { ChatRecord } from './chat-driver'
 
 describe('chat delivery status', () => {
@@ -28,4 +28,24 @@ describe('chat delivery status', () => {
     expect(chatDeliveryStatus(records, 'other')).toBe('undelivered')
     expect(chatDeliveryStatus(records, 'missing')).toBeNull()
   })
+})
+
+it('replays pre-existing pipe receipts and only a matching Codex reply settles the steer', () => {
+  const ref = 'steered'
+  const attempt = 'attempt'
+  const out = { dir: 'out', at: 1, ref, deliveryAttempt: attempt, frame: { method: 'turn/steer', id: 'antumi-steer-1' } } as const
+  const receipt = { dir: 'receipt', at: 2, ref } as const
+  const unrelated = { dir: 'in', at: 3, frame: { id: 'other', error: { code: -32000 } } } as const
+  const refused = { dir: 'in', at: 4, frame: { id: 'antumi-steer-1', error: { code: -32000 } } } as const
+  const taken = { dir: 'in', at: 4, frame: { id: 'antumi-steer-1', result: { turnId: 'turn-1' } } } as const
+  expect(chatDeliveryStatus([out, receipt, unrelated], ref)).toBe('uncertain')
+  expect(canRestoreChatQueueEntry([out, receipt, unrelated], ref)).toBe(false)
+  expect(chatDeliveryStatus([out, receipt, refused, receipt], ref)).toBe('undelivered')
+  expect(canRestoreChatQueueEntry([out, receipt, refused], ref)).toBe(true)
+  expect(chatSendAttempt([out, receipt, refused], ref, attempt)).toBe('queued')
+  expect(chatSendAttempt([{ ...out, strict: true }, receipt, refused], ref, attempt)).toBe('undelivered')
+  expect(chatDeliveryStatus([out, receipt, taken, refused], ref)).toBe('submitted')
+  const retry = { ...out, frame: { method: 'turn/start', id: 'antumi-turn-2' } }
+  expect(chatDeliveryStatus([out, receipt, refused, retry], ref)).toBe('uncertain')
+  expect(chatSendAttempt([out, receipt, refused, retry, receipt], ref, attempt)).toBe('submitted')
 })

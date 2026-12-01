@@ -2654,14 +2654,17 @@ export class ConversationService {
 
   private checkSentRef(id: string, ref: string, since: number, checkUncertain: boolean): boolean {
     const conversation = this.get(id)
-    for (const stage of this.store.stages(id)) {
+    const stages = this.store.stages(id)
+    let rejected = false
+    for (const stage of stages) {
       if (stage.endedAt !== null && stage.endedAt < since) continue
       const chat = this.chatStage(conversation, stage)
       if (checkUncertain) this.chats.assertDelivery(chat, ref)
       if (this.chats.submitted(chat, ref)) return true
       if (this.chats.items(chat).some((item) => item.id === `u:${ref}`) && !this.chats.undelivered(chat, ref)) return true
+      if (checkUncertain && this.chats.deliveryReceipt(chat, ref) === 'undelivered') rejected = true
     }
-    return false
+    return rejected && stages.some((stage) => this.chats.queueEditRecorded(this.chatStage(conversation, stage), ref))
   }
 
   sourceDeliveryReceipt(id: string, ref: string, known: import('@antumi/protocol').SourceDelivery['state']): import('./source-updates').SourceDeliveryReceipt | null {
@@ -2739,9 +2742,8 @@ export class ConversationService {
   }
 
   cancelQueued(id: string, ref?: string, requireQueued = false): void {
-    this.get(id)
-    if (requireQueued && ref && this.store.stages(id).some((stage) => ChatLog.of(this.sessionsRoot, id, stage.id)
-      .read().records.some((record) => record.dir === 'queue' && record.ref === ref && record.edit))) return
+    const conversation = this.get(id)
+    if (requireQueued && ref && this.store.stages(id).some((stage) => this.chats.queueEditRecorded(this.chatStage(conversation, stage), ref))) return
     if (requireQueued && this.chats.activity(id) === null) {
       throw new Rejection('chat-nothing-queued', 'the message is no longer waiting in the queue')
     }

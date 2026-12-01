@@ -10,6 +10,7 @@ import { messageText, steerRefusedText, type ChatAnswer, type ChatDriver, type C
 import { ChatItems, clip, type UsageLimitHit } from '../../chat-items'
 import { ChatQueue } from '../../chat-queue'
 import { StageState } from '../../chat-stage-state'
+import { codexSteerRequestId } from '../../chat-delivery-status'
 import { Rejection } from '../../rejection'
 import { codexCommand, codexCommands, commandRequest, requestText, type CodexSkill } from './codex-commands'
 import { offeredCommand } from '../../agent-commands'
@@ -514,7 +515,7 @@ export class CodexAppServer implements ChatDriver {
   private readonly endedTurns = new Set<string>()
   // Messages sent into the running turn, by request, until Codex takes or refuses them: one taken
   // shows as sent then; one refused waits in the queue for the turn to end instead.
-  private readonly steering = new Map<string, { text: string; images: ChatImage[]; ref: string; strict: boolean }>()
+  private readonly steering = new Map<string, { text: string; images: ChatImage[]; ref: string; strict: boolean; references?: ChatReference[]; deliveryAttempt?: string; literalSlashPrompt?: boolean }>()
   // Questions asked in passing and not yet answered, by request id, oldest first.
   private readonly asks = new Map<string, string>()
   private steers = 0
@@ -550,6 +551,7 @@ export class CodexAppServer implements ChatDriver {
   private readonly state: StageState
   private readonly queue = new ChatQueue()
   private modelsRequested = false
+  private readonly steerDeliveries = new Set<string>()
   private configRequested = false
   private skillsRequested = false
   private skills: CodexSkill[] = []
@@ -582,8 +584,13 @@ export class CodexAppServer implements ChatDriver {
   }
 
   apply(record: ChatRecord): void {
-    if (record.dir === 'out' && record.ref) this.items.beginDelivery(record.ref)
-    if (record.dir === 'receipt' || record.dir === 'undelivered') this.items.rememberDelivery(record.ref, record.dir === 'receipt' ? 'submitted' : 'undelivered', record.at)
+    if (record.dir === 'out' && record.ref) {
+      this.items.beginDelivery(record.ref)
+      if (codexSteerRequestId(record.frame)) this.steerDeliveries.add(record.ref)
+      else this.steerDeliveries.delete(record.ref)
+    }
+    if (record.dir === 'receipt' && !this.steerDeliveries.has(record.ref)) this.items.rememberDelivery(record.ref, 'submitted', record.at)
+    if (record.dir === 'undelivered') this.items.rememberDelivery(record.ref, 'undelivered', record.at)
     if (record.dir === 'out' && record.ref && record.references) this.items.rememberReferences(record.ref, record.references)
     switch (record.dir) {
       case 'in': {
@@ -593,7 +600,7 @@ export class CodexAppServer implements ChatDriver {
       }
       case 'out': {
         const frame = Frame.safeParse(record.frame)
-        if (frame.success) this.sent(frame.data, record.at, record.ref, record.images ?? [], record.strict === true)
+        if (frame.success) this.sent(frame.data, record.at, record.ref, record.images ?? [], record.strict === true, record)
         break
       }
       case 'note':
@@ -1096,7 +1103,7 @@ export class CodexAppServer implements ChatDriver {
         this.startError = error ?? 'Codex did not open a thread'
       }
     } else if (method === 'turn/steer') {
-      this.steered(String(frame.id), error, at)
+      if (error !== null || frame.result !== undefined) this.steered(String(frame.id), error, at)
     } else if (method === 'thread/backgroundTerminals/list') {
       if (this.listingTerminals === String(frame.id)) this.listingTerminals = null
       for (const terminal of TerminalList.safeParse(frame.result).data?.data ?? []) {
@@ -1581,7 +1588,7 @@ export class CodexAppServer implements ChatDriver {
     this.asks.set(requestId, itemId)
   }
 
-  private sent(frame: Frame, at: number, ref: string | undefined, images: readonly ChatImage[], strict = false): void {
+  private sent(frame: Frame, at: number, ref: string | undefined, images: readonly ChatImage[], strict = false, out?: Extract<ChatRecord, { dir: 'out' }>): void {
     // Whatever the user says next answers, or passes over, what was asked in passing.
     if (frame.method === 'turn/start' || frame.method === 'turn/steer') {
       for (const requestId of [...this.asks.keys()]) this.closeAsk(requestId, null, at)
@@ -1611,7 +1618,7 @@ export class CodexAppServer implements ChatDriver {
       if (TURN_METHODS.has(frame.method)) this.startTurn(frame, at, ref, images)
       if (frame.method === 'turn/steer') {
         this.steers++
-        this.steering.set(String(frame.id), { text: inputText(frame.params), images: [...images], ref: ref ?? `steer-${this.steers}`, strict })
+        this.steering.set(String(frame.id), { text: inputText(frame.params), images: [...images], ref: ref ?? `steer-${this.steers}`, strict, references: out?.references, deliveryAttempt: out?.deliveryAttempt, literalSlashPrompt: out?.literalSlashPrompt })
       }
       return
     }
@@ -1660,13 +1667,14 @@ export class CodexAppServer implements ChatDriver {
     const message = this.steering.get(requestId)
     if (!message) return
     this.steering.delete(requestId)
-    if (error) {
+    this.items.rememberDelivery(message.ref, error !== null ? 'undelivered' : 'submitted', at)
+    if (error !== null) {
       const why = /no active turn/i.test(error) ? '这一轮刚好结束了' : error
       if (message.strict) {
         this.items.notice('warning', steerRefusedText(message.text, why), at, { id: `steer-refused:${message.ref}` })
         return
       }
-      this.queue.add(message.text, message.ref, message.images)
+      this.queue.add(message.text, message.ref, message.images, false, message.references, undefined, message.deliveryAttempt, message.literalSlashPrompt)
       this.items.notice('info', `没能插进正在进行的这一轮（${why}），已排到回合结束后发送`, at)
       return
     }

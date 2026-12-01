@@ -102,21 +102,25 @@ describe('provider agents share reliable failure handling', () => {
     } finally { cleanup() }
   })
 
-  it('does not repeat a submitted Codex steer before its user item arrives, including after replay', async () => {
+  it('does not repeat a written Codex steer until the agent answers, including after replay', async () => {
     const { stage, daemon, host, sessionId, cleanup } = await opened('codex')
     try {
       await host.send(stage.conversationId, 'first')
       daemon.emit(sessionId, { id: 'antumi-turn-1', result: { turn: { id: 'turn-1' } } })
       await host.send(stage.conversationId, 'steer', [], false, true, 'steer')
       expect(host.items(stage).find((item) => item.id === 'u:steer')).toBeUndefined()
-      expect(host.submitted(stage, 'steer')).toBe(true)
+      expect(host.deliveryReceipt(stage, 'steer')).toBe('uncertain')
       const writes = daemon.written(sessionId).length
-      await host.send(stage.conversationId, 'steer', [], false, true, 'steer')
-      expect(daemon.written(sessionId)).toHaveLength(writes)
+      const repeat = () => host.send(stage.conversationId, 'steer', [], false, true, 'steer')
+      await expect(repeat()).rejects.toMatchObject({ reason: 'delivery-uncertain' })
       host.forget(sessionId, stage.stageId)
-      expect(host.submitted(stage, 'steer')).toBe(true)
+      expect(host.deliveryReceipt(stage, 'steer')).toBe('uncertain')
       await host.open(stage, sessionId, 0, true)
-      await host.send(stage.conversationId, 'steer', [], false, true, 'steer')
+      await expect(repeat()).rejects.toMatchObject({ reason: 'delivery-uncertain' })
+      expect(daemon.written(sessionId)).toHaveLength(writes)
+      daemon.emit(sessionId, { id: 'antumi-steer-1', result: { turnId: 'turn-1' } })
+      expect(host.submitted(stage, 'steer')).toBe(true)
+      await repeat()
       expect(daemon.written(sessionId)).toHaveLength(writes)
     } finally { cleanup() }
   })

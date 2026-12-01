@@ -30,7 +30,7 @@ import { UsageLimitResumes } from './usage-limit-resume'
 import { CredentialStore } from './credential-store'
 import { ModelProviderStore } from './model-providers'
 import type { ModelProviderInput } from '@antumi/protocol'
-import { AgentProfile, ALLOW_SITE_ALWAYS, parseProcessOwner, PROCESS_OWNER_ENV } from '@antumi/protocol'
+import { AgentProfile, ALLOW_SITE_ALWAYS, branchSwitchMessage, parseProcessOwner, PROCESS_OWNER_ENV } from '@antumi/protocol'
 import * as chatCatalog from './chat-catalog'
 import { codex } from './agents/codex/codex-adapter'
 import { launchDir } from './stage-launch'
@@ -838,18 +838,44 @@ describe('ConversationService', () => {
     expect(service.stageChatItems(first.id, previous.id).find((item) => item.kind === 'state')).toMatchObject({ queue: [{ ref: 'second' }, { ref: 'third' }] })
   })
 
-  it('deduplicates a submitted steer whose agent acknowledgement is still pending', async () => {
+  it('blocks replay of a written steer until Codex confirms it', async () => {
     const first = await codexOpens(service.create('codex', []))
     await service.send(first.id, 'first')
     daemon.emit(first.sessionId!, { id: 'antumi-turn-1', result: { turn: { id: 'turn-1' } } })
     await service.send(first.id, 'steer', [], false, true, 'steer')
     expect(service.chatPage(first.id).items.find((item) => item.id === 'u:steer')).toBeUndefined()
-    expect(service.sentRef(first.id, 'steer', 0)).toBe(true)
+    expect(service.sentRef(first.id, 'steer', 0)).toBe(false)
     const writes = daemon.written(first.sessionId!).length
-    await service.send(first.id, 'steer', [], false, true, 'steer')
+    await expect(service.send(first.id, 'steer', [], false, true, 'steer')).rejects.toMatchObject({ reason: 'delivery-uncertain' })
     expect(daemon.written(first.sessionId!)).toHaveLength(writes)
+    daemon.emit(first.sessionId!, { id: 'antumi-steer-1', result: { turnId: 'turn-1' } })
+    expect(service.sentRef(first.id, 'steer', 0)).toBe(true)
+    await service.stop(first.id)
     service = serve()
     expect(service.sentRef(first.id, 'steer', 0)).toBe(true)
+  })
+
+  it('lets a desktop client take back a refused Codex steer with its original fields', async () => {
+    const chat = await codexOpens(service.create('codex', []))
+    const sessionId = chat.sessionId!
+    const image = await attachmentsAt(root).put(pngBytes(2, 2))
+    const text = '/work/repo/readme.md  keep  both spaces'
+    const references = [{ start: 0, end: '/work/repo/readme.md'.length, target: { kind: 'file' as const, path: '/work/repo/readme.md', relative: null } }]
+    const ref = randomUUID()
+    const deliveryAttempt = randomUUID()
+    await service.send(chat.id, 'first')
+    service.recordGitChange(chat.id, path.join(root, 'repo'), 'topic')
+    const prefix = branchSwitchMessage(['repo 现在在分支 topic'], '')
+    daemon.emit(sessionId, { id: 'antumi-turn-1', result: { turn: { id: 'running' } } })
+    await withLimits(async (limits) => {
+      const handlers = chatRpc(limits)
+      await handlers['conversations.send']({ id: chat.id, text, images: [image.id], references, steer: true, ref, deliveryAttempt }, connection)
+      daemon.emit(sessionId, { id: 'antumi-steer-1', error: { code: -32600, message: 'no active turn' } })
+      const state = service.chatPage(chat.id).items.findLast((item) => item.kind === 'state')
+      expect(state).toMatchObject({ queue: [{ ref, text: prefix + text, images: [{ id: image.id }], references: references.map((reference) => ({ ...reference, start: reference.start + prefix.length, end: reference.end + prefix.length })), deliveryAttempt, literalSlashPrompt: true }] })
+      await handlers['conversations.cancelQueued']({ id: chat.id, ref, requireQueued: true }, connection)
+      expect(service.chatPage(chat.id).items.findLast((item) => item.kind === 'state')).toMatchObject({ queue: [] })
+    }).finally(() => service.stop(chat.id))
   })
 
   it('settles an interrupted turn only once the agent says it ended, and at once when idle', async () => {
