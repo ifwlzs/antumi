@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { editDraftText, firstMessageDraft } from './file-mentions'
 import { RpcError, base64Url, createRpcClient, encodeChatLink, encodePairingCode, MOBILE_PROTOCOL_VERSION, type Conversation, type Task } from '@antumi/protocol'
 import type { MobileConnection, MobileConnectOptions } from '@antumi/protocol/mobile'
 import type { NotificationTarget } from './conversation-notifications'
@@ -44,7 +45,7 @@ vi.mock('@antumi/protocol/mobile', async (importOriginal) => ({ ...await importO
 vi.mock('./storage', () => ({
   phoneKey: vi.fn(async () => ({})), loadComputers: vi.fn(async () => []), loadSettings: vi.fn(async () => ({ lock: false, backgroundConnection: false, conversationAlerts: false })),
   readCache: vi.fn(async () => ({ conversations: [], chats: {} })), saveComputers: vi.fn(async () => {}), saveSettings: vi.fn(async () => {}),
-  dropCache: vi.fn(), writeCache: vi.fn(async () => {})
+  dropCache: vi.fn(), writeCache: vi.fn(async () => {}),
 }))
 
 import { loadComputers, loadSettings, saveComputers } from './storage'
@@ -64,7 +65,7 @@ function deferred<T>() {
 
 function link() {
   const close = vi.fn()
-  const call = vi.fn(async (_method?: string): Promise<unknown> => [])
+  const call = vi.fn(async (_method?: string, _params?: unknown): Promise<unknown> => [])
   const ended = deferred<string>()
   const connection: MobileConnection = {
     welcome: { type: 'welcome', computer: computer.name, deviceId: 'phone', access: 'view', serverVersion: '0.1', features: [] },
@@ -133,12 +134,15 @@ describe('sending from a task chat', () => {
     session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
     const phone = link()
     phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('mobile-file-mentions', 'chat-references', 'mobile-file-identity', 'mobile-file-send-verification')
     if (supported) phone.connection.welcome.features.push('mobile-task-chat-resume')
     const id = '21d98f36-e912-44ca-b990-bbac0f48895b'
     const conversation: Conversation = { id, taskId: 'task', title: 'Codex task', titleLocked: true, agent: 'codex', workspacePath: '/work', projectPaths: [], managedWorkspace: false, sessionId: null, createdAt: 0, updatedAt: 0 }
     phone.call.mockImplementation(async (method) => {
       if (method === 'conversations.list') return [conversation]
       if (method === 'conversations.continue') throw new RpcError('this conversation runs a task; go on from the task', -32000, 'task-conversation')
+      if (method === 'conversations.searchProjectFiles') return [{ kind: 'file', root: '/work', relative: 'task.md', path: '/work/task.md', identity: 'a'.repeat(64) }]
+      if (method === 'conversations.validateProjectFiles') return { status: 'valid' }
       if (method === 'tasks.resumeChat') return { id: 'task', conversationId: id, status: 'running' }
       if (method === 'conversations.send') return { ok: true }
       return []
@@ -147,13 +151,21 @@ describe('sending from a task chat', () => {
     try {
       await session.connect(computer.key)
       session.useSession.setState({ conversations: { [id]: conversation } })
-      session.setDraft(id, () => ({ text: 'Reply only with ANTUMI_TEST', images: [] }))
+      const [match] = (await session.searchProjectFiles({ kind: 'conversation', id }, 'ta')) ?? []
+      expect(phone.call).toHaveBeenCalledWith('conversations.searchProjectFiles', { scope: { kind: 'conversation', id }, query: 'ta' })
+      const before = 'Read @task.txt briefly'
+      session.setDraftText(id, before)
+      session.pickDraftFile(id, before, { start: 5, end: 14, query: 'ta' }, match!, 'codex', '/work')
+      session.setDraftText(id, 'Please read task.md briefly')
+      const text = 'Please read task.md briefly'
+      const references = [{ start: 12, end: 19, target: { kind: 'file', path: '/work/task.md', relative: 'task.md' } }]
+      expect(phone.call).not.toHaveBeenCalledWith('conversations.send', expect.anything())
       session.submitDraft(id)
       if (supported) {
-        await vi.waitFor(() => expect(phone.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({ id, text: 'Reply only with ANTUMI_TEST' })))
+        await vi.waitFor(() => expect(phone.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({ id, text, references })))
         expect(phone.call).toHaveBeenCalledWith('tasks.resumeChat', { id: 'task' })
       } else {
-        await vi.waitFor(() => expect(session.useSession.getState().drafts[id]?.text).toBe('Reply only with ANTUMI_TEST'))
+        await vi.waitFor(() => expect(session.useSession.getState().drafts[id]).toMatchObject({ text, references }))
         expect(phone.call).not.toHaveBeenCalledWith('conversations.send', expect.anything())
       }
       expect(phone.call).not.toHaveBeenCalledWith('conversations.continue', { id })
@@ -163,18 +175,250 @@ describe('sending from a task chat', () => {
   })
 })
 
+describe('editing a picked file at repeated characters', () => {
+  const file = (start: number, end: number, relative: string) => ({
+    start, end, target: { kind: 'file' as const, path: '/project/' + relative, relative }
+  })
+  const left = file(0, 4, 'left')
+  const repeated = file(6, 9, 'aaa')
+  const right = file(13, 18, 'right')
+  const draft = { text: 'left aaaaaaa right', images: [], references: [left, repeated, right] }
+  const caret = (position: number) => ({ start: position, end: position })
+
+  it.each([
+    { name: 'insert inside', text: 'left aaaaaaaa right', before: caret(7), after: caret(8), expected: [left, file(14, 19, 'right')] },
+    { name: 'insert at the left edge', text: 'left aaaaaaaa right', before: caret(6), after: caret(7), expected: [left, file(7, 10, 'aaa'), file(14, 19, 'right')] },
+    { name: 'insert at the right edge', text: 'left aaaaaaaa right', before: caret(9), after: caret(10), expected: [left, repeated, file(14, 19, 'right')] },
+    { name: 'delete inside', text: 'left aaaaaa right', before: caret(8), after: caret(7), expected: [left, file(12, 17, 'right')] },
+    { name: 'delete just before', text: 'left aaaaaa right', before: caret(6), after: caret(5), expected: [left, file(5, 8, 'aaa'), file(12, 17, 'right')] },
+    { name: 'delete just after', text: 'left aaaaaa right', before: caret(9), after: caret(9), expected: [left, repeated, file(12, 17, 'right')] },
+    { name: 'replace selected characters across the edge', text: 'left aaaaaa right', before: { start: 8, end: 10 }, after: caret(9), expected: [left, file(12, 17, 'right')] },
+    { name: 'replace a selection just outside', text: 'left aaaaaa right', before: { start: 9, end: 11 }, after: caret(10), expected: [left, repeated, file(12, 17, 'right')] },
+    { name: 'an ambiguous edit without a caret', text: 'left aaaaaaaa right', before: undefined, after: undefined, expected: [left, file(14, 19, 'right')] }
+  ])('updates references for $name', ({ text, before, after, expected }) => {
+    expect(editDraftText(draft, text, before, after)).toEqual({ text, images: [], references: expected })
+  })
+})
+
+describe('the first message with a project file', () => {
+  const id = '21d98f36-e912-44ca-b990-bbac0f48895b'
+  const created: Conversation = {
+    id, title: 'New chat', titleLocked: false, agent: 'codex', workspacePath: '/tree/main', projectPaths: ['/tree/main', '/tree/extra'],
+    managedWorkspace: true, sessionId: null, createdAt: 0, updatedAt: 0
+  }
+  const source = { kind: 'file' as const, root: '/source/extra', relative: 'docs/untracked.md', path: '/source/extra/docs/untracked.md', identity: 'a'.repeat(64) }
+
+  it('preserves POSIX backslashes in a selected relative file name', () => {
+    const relative = 'docs/part\\name.md'
+    const draft = {
+      text: 'Read @part please', images: [], references: [{
+        start: 5, end: 10, target: { kind: 'file' as const, path: `/source/main/${relative}`, relative },
+        fileSelection: { identity: 'a'.repeat(64), root: '/source/main', workspace: '/source/main' }
+      }]
+    }
+    const first = firstMessageDraft(draft, ['/source/main'], '/source/main', 'codex', ['/source/main'])
+    expect(first.references?.[0]?.target).toMatchObject({ relative })
+  })
+
+  it.each(['sent', 'continue rejected', 'send rejected', 'send uncertain'])('keeps the picked file through create and %s', async (outcome) => {
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('chat-references', 'mobile-file-mentions', 'mobile-file-identity', 'mobile-file-send-verification')
+    const { RpcError: LiveRpcError } = await import('@antumi/protocol')
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.searchProjectFiles') return [source]
+      if (method === 'conversations.validateProjectFiles') return { status: 'valid' }
+      if (method === 'conversations.create') return created
+      if (method === 'conversations.continue') {
+        if (outcome === 'continue rejected') throw new LiveRpcError('cannot start', -32000, 'agent-capacity')
+        return { ...created, sessionId: 'running', chat: { turn: 'idle' } }
+      }
+      if (method === 'conversations.send') {
+        if (outcome === 'send rejected') throw new LiveRpcError('cannot send', -32000, 'session-not-found')
+        if (outcome === 'send uncertain') throw new Error('link lost')
+        return { ok: true }
+      }
+      return []
+    })
+    transport.mockResolvedValue(phone.connection)
+    try {
+      await session.connect(computer.key)
+      const projectPaths = ['/source/main', '/source/extra']
+      const scope = { kind: 'new' as const, projectPaths }
+      expect(await session.searchProjectFiles(scope, 'file')).toEqual([source])
+      expect(phone.call).toHaveBeenCalledWith('conversations.searchProjectFiles', { scope, query: 'file' })
+      const draftId = session.NEW_CONVERSATION_DRAFT
+      session.setDraftText(draftId, '  Read @fi please')
+      session.pickDraftFile(draftId, '  Read @fi please', { start: 7, end: 10, query: 'fi' }, source, 'codex', projectPaths[0]!)
+      expect(phone.call).not.toHaveBeenCalledWith('conversations.send', expect.anything())
+      expect(await session.startConversation({ agent: 'codex', projectPaths, worktree: true, permissionMode: 'ask' })).toBe(id)
+      // The new checkout need not contain a file from the original project.
+      const text = 'Read /source/extra/docs/untracked.md please'
+      const references = [{ start: 5, end: 36, target: { kind: 'file', path: source.path, relative: null } }]
+      if (outcome === 'sent') {
+        const checks = phone.call.mock.calls.filter(([method]) => method === 'conversations.validateProjectFiles')
+        expect(checks).toEqual([
+          ['conversations.validateProjectFiles', { scope, targets: [{ path: source.path, kind: 'file', identity: source.identity, relative: null }] }],
+          ['conversations.validateProjectFiles', { scope: { kind: 'conversation', id }, workspace: created.workspacePath, targets: [] }],
+          ['conversations.validateProjectFiles', { scope: { kind: 'conversation', id }, workspace: created.workspacePath,
+            firstMessage: { ref: expect.any(String), source: source.root }, targets: [{ path: source.path, kind: 'file', identity: source.identity, relative: null }] }]
+        ])
+      }
+      const methods = () => phone.call.mock.calls.map(([method]) => method).filter((method) => method?.startsWith('conversations.') && !['conversations.list', 'conversations.searchProjectFiles', 'conversations.validateProjectFiles'].includes(method))
+      if (outcome === 'continue rejected' || outcome === 'send rejected') {
+        await vi.waitFor(() => expect(session.useSession.getState().drafts[id]).toMatchObject({
+          text: '  ' + text, references: references.map((reference) => ({ ...reference, start: reference.start + 2, end: reference.end + 2 }))
+        }))
+      } else {
+        await vi.waitFor(() => expect(session.useSession.getState().deliveries[id]?.[0]?.phase).toBe(outcome === 'sent' ? 'sent' : 'failed'))
+      }
+      expect(methods()).toEqual(['conversations.create', 'conversations.continue', ...(outcome === 'continue rejected' ? [] : ['conversations.send'])])
+      if (outcome !== 'continue rejected') expect(phone.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({
+        id, text, references,
+        projectFileVerification: { workspace: created.workspacePath, selections: [{ identity: source.identity, source: source.root }] }
+      }))
+      if (outcome === 'send uncertain') {
+        const message = session.useSession.getState().deliveries[id]?.[0]
+        expect(message).toMatchObject({ uncertain: true, text, references })
+        session.restoreDelivery(id, message!.ref)
+        expect(session.useSession.getState().drafts[id]).toBeUndefined()
+      }
+      expect(session.useSession.getState().drafts[draftId]).toBeUndefined()
+    } finally {
+      await session.disconnect()
+    }
+  })
+
+  it('keeps a same-name file from project A until the user picks the file in project B', async () => {
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('chat-references', 'mobile-file-mentions', 'mobile-file-identity', 'mobile-file-send-verification')
+    const projectB = { ...created, workspacePath: '/project-b', projectPaths: ['/project-b'] }
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.validateProjectFiles') return { status: 'valid' }
+      if (method === 'conversations.create') return projectB
+      if (method === 'conversations.continue') return { ...projectB, sessionId: 'running', chat: { turn: 'idle' } }
+      if (method === 'conversations.send') return { ok: true }
+      return []
+    })
+    transport.mockResolvedValue(phone.connection)
+    const pickFile = (root: string) => {
+      const draftId = session.NEW_CONVERSATION_DRAFT
+      session.setDraftText(draftId, 'Read @README')
+      session.pickDraftFile(draftId, 'Read @README', { start: 5, end: 12, query: 'README' },
+        { kind: 'file', root, relative: 'README', path: root + '/README', identity: 'a'.repeat(64) }, 'codex', root)
+      return session.useSession.getState().drafts[draftId]
+    }
+    try {
+      await session.connect(computer.key)
+      const original = pickFile('/project-a')
+      const options = { agent: 'codex', projectPaths: ['/project-b'], worktree: false, permissionMode: 'ask' } as const
+      expect(await session.startConversation(options)).toBeNull()
+      expect(session.useSession.getState().drafts[session.NEW_CONVERSATION_DRAFT]).toEqual(original)
+      expect(phone.call).not.toHaveBeenCalledWith('conversations.create', expect.anything())
+      expect(phone.call).not.toHaveBeenCalledWith('conversations.send', expect.anything())
+      pickFile('/project-b')
+      expect(await session.startConversation(options)).toBe(id)
+      expect(phone.call).toHaveBeenCalledWith('conversations.create', expect.objectContaining({ projectPaths: ['/project-b'] }))
+      await vi.waitFor(() => expect(phone.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({
+        id, text: 'Read README', references: [{ start: 5, end: 11, target: { kind: 'file', path: '/project-b/README', relative: 'README' } }]
+      })))
+    } finally {
+      await session.disconnect()
+    }
+  })
+
+  it.each(['new', 'plain', 'task'])('sends edited file references from %s chat', async (scope) => {
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('chat-references', 'mobile-file-mentions', 'mobile-file-identity', 'mobile-file-send-verification')
+    const running = { ...created, workspacePath: '/project', projectPaths: ['/project'], sessionId: 'running',
+      ...(scope === 'task' ? { taskId: 'task-fixture' } : {}) }
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.validateProjectFiles') return { status: 'valid' }
+      if (method === 'conversations.create' || method === 'conversations.continue') return running
+      if (method === 'conversations.send') return { ok: true }
+      return []
+    })
+    transport.mockResolvedValue(phone.connection)
+    try {
+      await session.connect(computer.key)
+      session.useSession.setState((state) => ({ conversations: { ...state.conversations, [id]: running } }))
+      const draftId = scope === 'new' ? session.NEW_CONVERSATION_DRAFT : id
+      session.setDraftText(draftId, 'Read @aaa @next')
+      const pick = (file: string, start: number, end: number) =>
+        session.pickDraftFile(draftId, session.useSession.getState().drafts[draftId]!.text, { start, end, query: file },
+          { kind: 'file', root: '/project', path: '/project/' + file, relative: file, identity: 'a'.repeat(64) }, 'codex', '/project')
+      pick('aaa', 5, 9)
+      pick('next', 9, 14)
+      // The selection replaces one "a" with two inside the first reference.
+      session.setDraftText(draftId, 'Read aaaa next ', { start: 6, end: 7 }, { start: 8, end: 8 })
+      if (scope === 'new') {
+        expect(await session.startConversation({ agent: 'codex', projectPaths: ['/project'], worktree: false, permissionMode: 'ask' })).toBe(id)
+      } else {
+        session.submitDraft(id)
+      }
+      await vi.waitFor(() => expect(phone.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({
+        id, text: 'Read aaaa next', references: [{ start: 10, end: 14, target: { kind: 'file', path: '/project/next', relative: 'next' } }]
+      })))
+      expect(phone.call.mock.calls.filter(([method]) => method === 'conversations.send')).toHaveLength(1)
+    } finally {
+      await session.disconnect()
+    }
+  })
+
+  it('does not ask a legacy core to find files and retains a rejected new draft', async () => {
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('file-mentions', 'chat-references')
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.create') throw new Error('cannot create')
+      return []
+    })
+    transport.mockResolvedValue(phone.connection)
+    try {
+      await session.connect(computer.key)
+      const projectPaths = ['/source/main']
+      expect(await session.searchProjectFiles({ kind: 'new', projectPaths }, 'file')).toBeNull()
+      expect(phone.call).not.toHaveBeenCalledWith('conversations.searchProjectFiles', expect.anything())
+      session.setDraftText(session.NEW_CONVERSATION_DRAFT, 'Read @file')
+      expect(await session.startConversation({ agent: 'codex', projectPaths, worktree: false, permissionMode: 'ask' })).toBeNull()
+      expect(session.useSession.getState().drafts[session.NEW_CONVERSATION_DRAFT]?.text).toBe('Read @file')
+    } finally {
+      await session.disconnect()
+    }
+  })
+})
+
 it('keeps an explicitly rejected message and its references when new images fill the input', async () => {
   const phone = link()
   phone.connection.welcome.access = 'operate'
-  phone.connection.welcome.features.push('chat-references')
+  phone.connection.welcome.features.push('chat-references', 'mobile-file-identity', 'mobile-file-send-verification')
   const id = '21d98f36-e912-44ca-b990-bbac0f48895b'
   const firstReply = deferred<never>()
+  const conversation: Conversation = {
+    id, agent: 'codex', workspacePath: '/work', projectPaths: ['/work'], sessionId: 'session',
+    title: 'Fixture', titleLocked: false, managedWorkspace: false, createdAt: 0, updatedAt: 0
+  }
   const image = (n: number) => ({ id: n.toString(16).padStart(64, '0') + '.png', width: 2, height: 2 })
   const original = { text: 'old.ts', images: [image(10)] }
   const current = { text: 'new.ts', images: Array.from({ length: 10 }, (_, i) => image(i)) }
-  const reference = (text: string) => ({ start: 0, end: text.length, target: { kind: 'file' as const, path: '/work/' + text, relative: text } })
+  const reference = (text: string) => ({
+    start: 0, end: text.length, target: { kind: 'file' as const, path: '/work/' + text, relative: text },
+    fileSelection: { identity: 'a'.repeat(64), root: '/work', workspace: null }
+  })
   let sends = 0
   phone.call.mockImplementation(async (method) => {
+    if (method === 'conversations.list') return [conversation]
+    if (method === 'conversations.validateProjectFiles') return { status: 'valid' }
     if (method !== 'conversations.send') return []
     if (++sends === 1) return firstReply.promise
     return { ok: true }
@@ -184,13 +428,14 @@ it('keeps an explicitly rejected message and its references when new images fill
   transport.mockResolvedValue(phone.connection)
   try {
     await session.connect(computer.key)
+    session.useSession.setState({ conversations: { [id]: conversation } })
     session.setDraft(id, () => ({ ...original, references: [reference(original.text)] }))
     session.submitDraft(id)
     await vi.waitFor(() => expect(sends).toBe(1))
     const ref = session.useSession.getState().deliveries[id]![0]!.ref
     session.setDraft(id, () => ({ ...current, references: [reference(current.text)] }))
     const { RpcError: LiveRpcError } = await import('@antumi/protocol')
-    const rejected = new LiveRpcError('session was gone', -32000, 'session-not-found')
+    const rejected = new LiveRpcError('could not verify', -32000, 'project-file-unknown')
     firstReply.reject(rejected)
     await vi.waitFor(() => expect(session.useSession.getState().deliveries[id]?.[0]).toMatchObject({
       ...original, ref, references: [reference(original.text)], phase: 'failed', uncertain: false
@@ -238,6 +483,171 @@ describe('task actions from the Android session', () => {
     } finally {
       await session.disconnect()
     }
+  })
+})
+
+describe('verifying picked files before sending from Android', () => {
+  const id = '21d98f36-e912-44ca-b990-bbac0f48895b'
+  const projectPaths = ['/project']
+  const conversation: Conversation = {
+    id, title: 'Fixture', titleLocked: true, agent: 'codex', workspacePath: '/project', projectPaths,
+    managedWorkspace: false, sessionId: null, createdAt: 0, updatedAt: 0
+  }
+  const picked = { kind: 'file' as const, path: '/project/file.md', root: '/project', relative: 'file.md', identity: 'a'.repeat(64) }
+
+  async function open(entry: string, validate: () => Promise<unknown>, legacy = false, rejectSend = false) {
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('chat-references', 'mobile-file-mentions', 'mobile-task-chat-resume')
+    phone.connection.welcome.features.push('mobile-file-identity')
+    if (!legacy) phone.connection.welcome.features.push('mobile-file-send-verification')
+    const current = entry === 'task' ? { ...conversation, taskId: 'task' } : conversation
+    let rejected = false
+    const { RpcError: LiveRpcError } = await import('@antumi/protocol')
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.list') return entry === 'new' ? [] : [current]
+      if (method === 'conversations.create') return conversation
+      if (method === 'conversations.continue') return { ...current, sessionId: 'running', chat: { turn: 'idle' } }
+      if (method === 'tasks.resumeChat') return { id: 'task', conversationId: id, status: 'running' }
+      if (method === 'conversations.searchProjectFiles') return [picked]
+      if (method === 'conversations.validateProjectFiles') return validate()
+      if (method === 'conversations.send') {
+        if (rejectSend && !rejected) { rejected = true; throw new LiveRpcError('gone', -32000, 'session-not-found') }
+        return { ok: true }
+      }
+      return []
+    })
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    transport.mockResolvedValue(phone.connection)
+    await session.connect(computer.key)
+    if (entry !== 'new') session.useSession.setState({ conversations: { [id]: current } })
+    const navigation = await import('./navigation')
+    const route = entry === 'new' ? { name: 'new' as const } : { name: 'chat' as const, id }
+    navigation.push(route)
+    const draftId = entry === 'new' ? session.NEW_CONVERSATION_DRAFT : id
+    const scope = entry === 'new' ? { kind: 'new' as const, projectPaths } : { kind: 'conversation' as const, id }
+    const matches = await session.searchProjectFiles(scope, 'file')
+    const match = legacy ? picked : matches?.[0]
+    const before = '  Read @file please  '
+    session.setDraft(draftId, () => ({ text: before, images: [{ id: 'image', width: 10, height: 20 }] }))
+    session.pickDraftFile(draftId, before, { start: 7, end: 12, query: 'file' }, match!, 'codex', '/project')
+    const send = () => entry === 'new'
+      ? session.startConversation({ agent: 'codex', projectPaths, worktree: false, permissionMode: 'ask' })
+      : session.submitDraft(id)
+    const calls = (method: string) => phone.call.mock.calls.filter(([name]) => name === method)
+    return { navigation, route, draftId, send, calls }
+  }
+
+  it.each(['new', 'plain', 'task'])('blocks a replaced file in %s and sends exactly once after explicit recovery', async (entry) => {
+    let result = { status: 'changed' }
+    const { draftId, send, calls } = await open(entry, async () => result)
+    try {
+      const original = session.useSession.getState().drafts[draftId]
+      await send()
+      await vi.waitFor(() => expect(session.useSession.getState().notice).toMatch(/changed|变更|更换/i))
+      expect(session.useSession.getState().drafts[draftId]).toEqual(original)
+      expect(calls('conversations.validateProjectFiles')).toHaveLength(1)
+      expect(calls('conversations.create')).toHaveLength(0)
+      expect(calls('conversations.continue')).toHaveLength(0)
+      expect(calls('tasks.resumeChat')).toHaveLength(0)
+      expect(calls('conversations.send')).toHaveLength(0)
+      result = { status: 'valid' }
+      // Explicitly pick the replacement, then press send again.
+      const before = '  Read @file please  '
+      session.setDraftText(draftId, before)
+      session.pickDraftFile(draftId, before, { start: 7, end: 12, query: 'file' }, { ...picked, identity: 'b'.repeat(64) }, 'codex', '/project')
+      await send()
+      await vi.waitFor(() => expect(calls('conversations.send')).toHaveLength(1))
+      expect(calls('conversations.send')).toEqual([['conversations.send', expect.objectContaining({
+        id, text: 'Read file.md please', images: ['image'],
+        references: [{ start: 5, end: 12, target: { kind: 'file', path: picked.path, relative: picked.relative } }]
+      })]])
+      expect(calls('conversations.validateProjectFiles')).toHaveLength(3)
+      expect(calls('conversations.create')).toHaveLength(entry === 'new' ? 1 : 0)
+      expect(calls('conversations.continue')).toHaveLength(entry === 'task' ? 0 : 1)
+      expect(calls('tasks.resumeChat')).toHaveLength(entry === 'task' ? 1 : 0)
+    } finally { await session.disconnect() }
+  })
+
+  it.each(['new', 'plain', 'task'])('validates a restored draft again in %s before any second send', async (entry) => {
+    let result = { status: 'valid' }
+    const { navigation, draftId, send, calls } = await open(entry, async () => result, false, true)
+    try {
+      await send()
+      await vi.waitFor(() => expect(session.useSession.getState().drafts[id]?.text).toBe(entry === 'new' ? '  Read file.md please  ' : 'Read file.md please'))
+      const restored = session.useSession.getState().drafts[id]
+      expect(calls('conversations.send')).toHaveLength(1)
+      if (draftId !== id) navigation.push({ name: 'chat', id })
+      result = { status: 'missing' }
+      session.submitDraft(id)
+      await vi.waitFor(() => expect(session.useSession.getState().notice).toMatch(/missing|找不到/i))
+      expect(session.useSession.getState().drafts[id]).toEqual(restored)
+      expect(calls('conversations.send')).toHaveLength(1)
+    } finally { await session.disconnect() }
+  })
+
+  it.each(['new', 'plain', 'task'])('keeps the original draft if the target changes while resuming %s', async (entry) => {
+    let checks = 0
+    const { draftId, send, calls } = await open(entry, async () => ({ status: ++checks === 1 ? 'valid' : 'changed' }))
+    try {
+      const original = session.useSession.getState().drafts[draftId]
+      await send()
+      await vi.waitFor(() => expect(session.useSession.getState().notice).toMatch(/changed|变更/i))
+      expect(session.useSession.getState().drafts[draftId]).toEqual(original)
+      expect(calls('conversations.validateProjectFiles')).toHaveLength(2)
+      expect(calls('conversations.send')).toHaveLength(0)
+      expect(calls('conversations.continue')).toHaveLength(entry === 'task' ? 0 : 1)
+      expect(calls('tasks.resumeChat')).toHaveLength(entry === 'task' ? 1 : 0)
+    } finally { await session.disconnect() }
+  })
+
+  it.each(['missing', 'outside', 'denied', 'unknown', 'rpc rejection', 'rpc unknown', 'legacy'])('keeps the entire draft when verification is %s', async (mode) => {
+    const { RpcError: LiveRpcError } = await import('@antumi/protocol')
+    const { draftId, send, calls } = await open('plain', async () => {
+      if (mode === 'rpc rejection') throw new LiveRpcError('blocked', -32000, 'channel-managed')
+      if (mode === 'rpc unknown') throw new LiveRpcError('method not found', -32601, null)
+      if (mode === 'unknown') return undefined
+      return { status: mode }
+    }, mode === 'legacy')
+    try {
+      const original = session.useSession.getState().drafts[draftId]
+      await send()
+      await vi.waitFor(() => expect(session.useSession.getState().notice).toMatch(/file|文件/i))
+      expect(session.useSession.getState().drafts[draftId]).toEqual(original)
+      expect(calls('conversations.send')).toHaveLength(0)
+      expect(calls('conversations.validateProjectFiles')).toHaveLength(mode === 'legacy' ? 0 : 1)
+    } finally { await session.disconnect() }
+  })
+
+  it.each(['edit', 'project', 'workspace', 'close and reopen', 'double tap'])('never sends an obsolete snapshot during %s', async (action) => {
+    const check = deferred<unknown>()
+    const entry = action === 'project' ? 'new' : 'plain'
+    const { navigation, route, draftId, send, calls } = await open(entry, () => check.promise)
+    try {
+      const attempt = send()
+      await vi.waitFor(() => expect(calls('conversations.validateProjectFiles')).toHaveLength(1))
+      if (action === 'edit') session.setDraftText(draftId, 'Please read file.md now')
+      if (action === 'project') session.useSession.setState({ newProjectPaths: ['/other'] })
+      if (action === 'workspace') session.useSession.setState({ conversations: { [id]: { ...conversation, workspacePath: '/other' } } })
+      if (action === 'close and reopen') {
+        navigation.pop()
+        navigation.push({ ...route })
+      }
+      const latest = session.useSession.getState().drafts[draftId]
+      const duplicate = action === 'double tap' ? send() : undefined
+      check.resolve({ status: 'valid' })
+      await Promise.all([attempt, duplicate])
+      if (action === 'double tap') {
+        await vi.waitFor(() => expect(calls('conversations.send')).toHaveLength(1))
+        expect(calls('conversations.continue')).toHaveLength(1)
+      } else {
+        expect(calls('conversations.create')).toHaveLength(0)
+        expect(calls('conversations.continue')).toHaveLength(0)
+        expect(calls('conversations.send')).toHaveLength(0)
+        expect(session.useSession.getState().drafts[draftId]).toEqual(latest)
+      }
+    } finally { await session.disconnect() }
   })
 })
 

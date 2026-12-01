@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { agentDescriptor, chatReferencesFor, conversationReference, type ChatReference, type ChatReferenceTarget, type AgentKind, type Conversation, type ProjectFileMatch } from '@antumi/protocol'
+import { agentDescriptor, chatReferencesFor, insertMention, mentionText, spliceChatReferences as spliceMentions, type MentionRange, type ChatReference, type ChatReferenceTarget, type AgentKind, type Conversation } from '@antumi/protocol'
 
 const MAX_PROJECTS = 8
 // What a copy out of the input carries beside its text: the mentions in it.
@@ -10,57 +10,13 @@ const HELD_PASTE = 'antumi-held-paste:'
 export const heldPastePath = (id: string) => `${HELD_PASTE}${id}`
 export const isHeldPaste = (target: MentionTarget) => target.kind === 'file' && target.path.startsWith(HELD_PASTE)
 
-// The @word the caret is in: an @ not right after a letter or digit of a word (an address like
-// me@host is no mention, but Chinese runs straight into one: 看看@README), what follows it up to the
-// caret being the query, and the whole word being what a pick replaces.
-export type MentionRange = { start: number; end: number; query: string }
-
-export function mentionQuery(text: string, caret: number): MentionRange | null {
-  const match = /(?:^|[^\w.-])@(\S*)$/.exec(text.slice(0, caret))
-  if (!match) return null
-  const query = match[1] ?? ''
-  const rest = /^\S*/.exec(text.slice(caret))?.[0] ?? ''
-  return { start: caret - query.length - 1, end: caret + rest.length, query }
-}
-
-// What a mention points at. `relative` is set only inside the agent's working folder, where the
-// shorter path reads the same to it.
 export type MentionTarget = ChatReferenceTarget
-
-export function fileTarget(match: ProjectFileMatch, cwd: string | null): MentionTarget {
-  return { kind: match.kind, path: match.path, relative: match.root === cwd ? match.relative : null }
-}
+export { fileTarget, insertMention, mentionQuery, mentionText, type MentionRange } from '@antumi/protocol'
 
 // A file or folder dropped on the input, by its path on disk.
 export function pathTarget(path: string, kind: 'file' | 'directory', cwd: string | null): MentionTarget {
   const inside = cwd !== null && (path.startsWith(`${cwd}/`) || path.startsWith(`${cwd}\\`))
   return { kind, path, relative: inside ? path.slice(cwd.length + 1) : null }
-}
-
-// Claude Code reads `@path` itself, attaching the file (a folder's listing); Codex has no file
-// mentions, so it gets the path to read. A project is only named, for either. A long paste is a
-// path for every agent: attached whole, it would be the long message it was taken out of.
-export function mentionText(target: MentionTarget, agent: AgentKind): string {
-  if (target.kind === 'conversation') return conversationReference(target.id, target.title)
-  if (target.kind === 'agent') return `@${target.name}`
-  if (target.kind === 'squad') return conversationReference(target.id, `@${target.name}`).replace('antumi://conversation/', 'antumi://squad/')
-  const shown = target.relative ?? target.path
-  const written = target.kind === 'directory' ? `${shown}/` : shown
-  const spaced = /\s/.test(written)
-  if (agentDescriptor(agent).capabilities.pathMentions && target.kind !== 'project' && !(target.kind === 'file' && target.pasted)) return spaced ? `@"${written}"` : `@${written}`
-  return spaced ? `\`${written}\`` : written
-}
-
-// The text with the mention word replaced, and where the caret goes: past the space after it, so
-// the menu does not open again on what was just put in. A folder being opened gets no space after.
-// A space goes before it too where it follows other text: Claude takes @ only as a word's start.
-export function insertMention(text: string, range: MentionRange, inserted: string, closing: boolean): { text: string; caret: number } {
-  const before = text.slice(0, range.start)
-  const lead = before === '' || /\s$/.test(before) ? before : `${before} `
-  const after = text.slice(range.end)
-  if (!closing) return { text: lead + inserted + after, caret: lead.length + inserted.length }
-  const spaced = /^\s/.test(after) ? after : ` ${after}`
-  return { text: lead + inserted + spaced, caret: lead.length + inserted.length + 1 }
 }
 
 // A pick as the input holds it: its short name over [start, end) of the text, and what
@@ -75,15 +31,6 @@ export function mentionLabel(target: MentionTarget): string {
   if (target.kind === 'file' && target.pasted) return t('chatMentions.pastedText', { lines: target.pasted.lines })
   const name = target.path.split(/[\\/]/).filter(Boolean).at(-1) ?? target.path
   return target.kind === 'directory' ? `${name}/` : name
-}
-
-// The mentions once [from, to) of the text is replaced by `inserted` characters: those before it
-// stay, those after move with it, and any it reaches into go, their name no longer whole.
-function spliceMentions(mentions: readonly Mention[], from: number, to: number, inserted: number): Mention[] {
-  const delta = inserted - (to - from)
-  return mentions.flatMap((mention) => mention.end <= from ? [mention]
-    : mention.start >= to ? [{ ...mention, start: mention.start + delta, end: mention.end + delta }]
-      : [])
 }
 
 // The mentions carried from one text to the next, the change found between their common ends. A

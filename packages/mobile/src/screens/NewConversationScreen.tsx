@@ -1,14 +1,16 @@
-import { useEffect, useState } from 'react'
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { useEffect, useMemo, useState } from 'react'
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native'
 import { ArrowUp, Folder, GitBranch } from 'lucide-react-native'
 import { AgentPicker, ProjectsSheet, StartOptionsGroup, modelText, useStartChoices, useStartOptions } from '../components/pickers'
+import { FileMentionInput } from '../components/FileMentionInput'
 import { QuotaWarning, useNow } from '../components/quota'
 import { Chip, EmptyState, Muted, Screen, confirmTap } from '../components/ui'
+import { hasOutOfScopeDraftFiles } from '../file-mentions'
 import { t } from '../i18n'
 import { folderName } from '../labels'
-import { pop, push } from '../navigation'
+import { pop, push, useNavigation } from '../navigation'
 import { exhaustedText } from '../quota-text'
-import { isGitProject, startConversation, useSession } from '../session'
+import { isGitProject, NEW_CONVERSATION_DRAFT, startConversation, useSession } from '../session'
 import { radius, space, type, useTheme } from '../theme'
 
 // The message box leads, with where it runs and the send button inside it, as in a chat; the agent
@@ -17,15 +19,21 @@ export function NewConversationScreen() {
   const theme = useTheme()
   const { projects, project, agents, agent, setAgent, agentsFailed, retryAgents } = useStartChoices()
   // The primary first; until the user picks, the project the choices start on.
-  const [chosen, setChosen] = useState<string[] | null>(null)
-  const picked = chosen ?? (project ? [project] : [])
+  const chosen = useSession((state) => state.newProjectPaths)
+  const picked = useMemo(() => chosen ?? (project ? [project] : []), [chosen, project])
+  const scope = useMemo(() => picked.length ? { kind: 'new' as const, projectPaths: picked } : null, [picked])
   const primary = picked[0] ?? null
   const options = useStartOptions(agent)
   const [worktree, setWorktree] = useState(false)
   // What the computer said of each project; one it has not answered for yet counts as git, so the
   // choice does not flicker away while it is asked.
   const [git, setGit] = useState<Record<string, boolean>>({})
-  const [text, setText] = useState('')
+  const draft = useSession((state) => state.drafts[NEW_CONVERSATION_DRAFT])
+  const text = draft?.text ?? ''
+  const projectConflict = draft ? hasOutOfScopeDraftFiles(draft, picked) : false
+  useEffect(() => {
+    if (text && chosen === null && project) useSession.setState({ newProjectPaths: [project] })
+  }, [chosen, project, text])
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
   const usage = useSession((s) => s.usage)
@@ -43,17 +51,19 @@ export function NewConversationScreen() {
   }, [unasked])
   // Core lays out a worktree of every project, so each must be a git repo.
   const worktreeOffered = picked.length > 0 && picked.every((path) => git[path] !== false)
-  const ready = primary !== null && agent !== null && options !== null && text.trim() !== '' && !busy
+  const ready = primary !== null && agent !== null && options !== null && text.trim() !== '' && !busy && !projectConflict
   const start = async () => {
-    if (!ready || !agent || !options) return
+    const settings = ready && agent && options ? {
+      agent, projectPaths: picked, worktree: worktree && worktreeOffered,
+      permissionMode: options.mode, ...options.picked
+    } : null
+    if (!settings || busy) return
     confirmTap()
     setBusy(true)
-    const id = await startConversation({
-      agent, projectPaths: picked, worktree: worktree && worktreeOffered, text: text.trim(), images: [],
-      permissionMode: options.mode, ...options.picked
-    })
+    const route = useNavigation.getState().stack.at(-1)
+    const id = await startConversation(settings)
     setBusy(false)
-    if (id) {
+    if (id && useNavigation.getState().stack.at(-1) === route) {
       pop()
       push({ name: 'chat', id })
     }
@@ -64,15 +74,16 @@ export function NewConversationScreen() {
   return (
     <Screen title={t('newConversation')} onBack={() => pop()}>
       <View style={[styles.composer, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-        <TextInput
+        <FileMentionInput
+          draftId={NEW_CONVERSATION_DRAFT}
+          scope={scope}
+          cwd={primary}
+          agent={agent}
           style={[type.body, styles.input, { color: theme.text }]}
           placeholder={t('firstMessagePlaceholder')}
-          placeholderTextColor={theme.text3}
-          value={text}
-          onChangeText={setText}
-          multiline
           autoFocus
         />
+        {projectConflict ? <Text accessibilityLiveRegion="polite" style={[type.caption, { color: theme.textMuted }]}>{t('fileMentionProjectChanged')}</Text> : null}
         <View style={styles.bar}>
           <Chip icon={Folder} label={primary ? `${folderName(primary)}${picked.length > 1 ? ` +${picked.length - 1}` : ''}` : '…'} chevron onPress={() => setPicking(true)} />
           {worktreeOffered ? <Chip icon={GitBranch} label={t('newWorktree')} active={worktree} shrink={false} onPress={() => setWorktree(!worktree)} /> : null}
@@ -92,7 +103,7 @@ export function NewConversationScreen() {
       <AgentPicker title={t('agent')} agents={agents} agent={agent} onPick={setAgent} failed={agentsFailed} onRetry={retryAgents} />
       {exhausted ? <QuotaWarning text={exhausted} /> : null}
       {agent && options ? <StartOptionsGroup agent={agent} options={options} /> : null}
-      {picking && projects ? <ProjectsSheet projects={projects} picked={picked} onChange={setChosen} onClose={() => setPicking(false)} /> : null}
+      {picking && projects ? <ProjectsSheet projects={projects} picked={picked} onChange={(paths) => useSession.setState({ newProjectPaths: paths })} onClose={() => setPicking(false)} /> : null}
     </Screen>
   )
 }

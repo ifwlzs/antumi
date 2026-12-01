@@ -566,7 +566,10 @@ export const MIGRATIONS = [
    CREATE UNIQUE INDEX tasks_source_investigation ON tasks(source_investigation_conversation_id);`,
   `ALTER TABLE tasks ADD COLUMN source_investigation_only INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE tasks ADD COLUMN source_repair_draft_id TEXT;`,
-  `ALTER TABLE conversation_stages ADD COLUMN launch_pending_at INTEGER;`
+  `ALTER TABLE conversation_stages ADD COLUMN launch_pending_at INTEGER;`,
+  `CREATE TABLE phone_file_origins (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, origin TEXT NOT NULL
+  );`
 ]
 
 

@@ -13,15 +13,17 @@ import { describeProjects } from './project-choices'
 import { EMPTY_BASELINE, type SmallModelStore } from './small-model-store'
 import { GitService } from './git-service'
 import type { GitFavoriteStore } from './git-favorite-store'
-import { SourceDeliveryInfo, agentDescriptor, CORE_FEATURES, PROTOCOL_VERSION, type ChatItem, type PullRequestLink, type RpcParsedParams } from '@antumi/protocol'
+import { SourceDeliveryInfo, agentDescriptor, CORE_FEATURES, PROTOCOL_VERSION, mentionText, validChatReferences, type ChatItem, type ProjectFileTarget, type PullRequestLink, type RpcParsedParams } from '@antumi/protocol'
 import packageJson from '../package.json' with { type: 'json' }
 import type { AgentRunStore } from './agent-run-store'
+import type { PhoneFileProof } from './chat-driver'
+import { phoneFileSourceRoot } from './phone-file-scope'
 import type { ChatTurnStore } from './chat-turn-store'
 import type { AttachmentStore } from './attachment-store'
 import type { AttachmentUploads } from './attachment-uploads'
 import type { BrowserService } from './browser-service'
 import type { SessionHost } from './daemon-client'
-import { findFiles, searchFiles } from './file-search'
+import { findFiles, searchFiles, searchScopedFiles, validateScopedFiles } from './file-search'
 import { ConversationFiles, fileScope } from './conversation-files'
 import { codexPreviewRoot, readCodexVisualization } from './agents/codex/codex-visualizations'
 import { ConversationPreviews } from './conversation-previews'
@@ -167,10 +169,12 @@ export function createRpcHandlers(
     if (conversations.get(id).channel) throw new Rejection('channel-managed', 'this conversation answers a chat platform; change it from its agent')
   }
   // A phone reaches only projects the user already worked in from the computer.
-  const requireRecentForPhone = (connection: Connection, paths: readonly string[]): void => {
-    if (!connection.mobile) return
+  const requireRecentProjects = (paths: readonly string[]): void => {
     const recent = new Set(projects.recent())
     if (!paths.every((each) => recent.has(each))) throw new Rejection('mobile-project-not-recent', 'pick a recent project')
+  }
+  const requireRecentForPhone = (connection: Connection, paths: readonly string[]): void => {
+    if (connection.mobile) requireRecentProjects(paths)
   }
   const teamCalls = () => { if (!squadCalls) throw new Rejection('squad-calls-unavailable'); return squadCalls }
   const profileService = () => {
@@ -332,6 +336,73 @@ export function createRpcHandlers(
     squads?.guardUser(id, true)
     if (conversation.archivedAt != null) throw new Rejection('conversation-archived')
   }
+  const scopedProjects = (scope: RpcParsedParams<'conversations.searchProjectFiles'>['scope'], connection: Connection) => {
+    if (scope.kind === 'new') {
+      requireRecentForPhone(connection, scope.projectPaths)
+      return { roots: scope.projectPaths, workspace: scope.projectPaths[0] }
+    }
+    guardChatChanges(scope.id)
+    const { workspacePath, projectPaths, referencePaths } = conversations.get(scope.id)
+    return { roots: [...new Set([workspacePath, ...projectPaths, ...referencePaths ?? []])], workspace: workspacePath }
+  }
+  const phoneFileProof = (params: RpcParsedParams<'conversations.send'>, deviceId: string): PhoneFileProof => {
+    const { id, ref, text, references, projectFileVerification: proof } = params
+    const files = (references ?? []).flatMap((reference) => {
+      const { target } = reference
+      return target.kind === 'file' || target.kind === 'directory' ? [{ reference, target }] : []
+    })
+    if (!proof || files.length !== proof.selections.length) {
+      throw new Rejection('project-file-proof-required', 'Update the phone app or remove and pick the file references again.')
+    }
+    const { agent } = conversations.get(id)
+    const targets: ProjectFileTarget[] = []
+    const sources = new Map<string, ProjectFileTarget[]>()
+    const valid = new Set(validChatReferences(text, references))
+    // Keep each proof bound to the file mention that goes into the agent's prompt.
+    for (const [index, { reference, target }] of files.entries()) {
+      const { start, end } = reference
+      const selection = proof.selections[index]
+      if (!selection || !valid.has(reference) || text.slice(start, end) !== mentionText(target, agent) ||
+        (selection.source && target.relative !== null)) throw new Rejection('project-file-changed')
+      const file = { kind: target.kind, path: target.path, relative: target.relative, identity: selection.identity }
+      if (selection.source) {
+        const group = sources.get(selection.source) ?? []
+        group.push(file)
+        sources.set(selection.source, group)
+      } else {
+        targets.push(file)
+      }
+    }
+    return { deviceId, pairedAt: mobileService().operatingPairing(deviceId), ref, workspace: proof.workspace, agent, targets,
+      sources: [...sources].map(([project, targets]) => ({ project, targets })) }
+  }
+  const verifyPhoneFileProof = async (id: string, proof: PhoneFileProof): Promise<void> => {
+    const scope = () => {
+      if (mobileService().operatingPairing(proof.deviceId) !== proof.pairedAt) throw new Rejection('mobile-not-allowed')
+      guardChatChanges(id)
+      taskChatReadyForPhone(id)
+      const { workspacePath, projectPaths, referencePaths, agent } = conversations.get(id)
+      if (proof.workspace !== workspacePath || proof.agent !== agent) throw new Rejection('project-file-workspace-changed')
+      return [...new Set([workspacePath, ...projectPaths, ...referencePaths ?? []])]
+    }
+    const roots = scope()
+    const check = async (roots: readonly string[], targets: readonly ProjectFileTarget[], alias?: string) => {
+      const status = await validateScopedFiles(roots, proof.workspace, targets, alias)
+      if (status !== 'valid') throw new Rejection(`project-file-${status}`, 'A selected file or folder could not be verified. Pick it again or remove the reference.')
+    }
+    const origin = proof.sources.length ? conversations.phoneFileOrigin(id) : null
+    await check(roots, proof.targets)
+    for (const { project, targets } of proof.sources) {
+      const root = phoneFileSourceRoot(project, proof.workspace, roots, proof, origin)
+      await check(root ? [root] : roots, targets, root ? undefined : project)
+    }
+    const after = scope()
+    if (roots.length !== after.length || roots.some((root, index) => root !== after[index])) throw new Rejection('project-file-workspace-changed')
+  }
+  conversations.setPhoneFileVerifier(verifyPhoneFileProof)
+  const confirmPhoneBypass = (id: string | null): void => {
+    if (!id || !conversations.allowsBypass(id)) throw new Rejection('mobile-bypass-confirmation', 'confirm full access on the computer first')
+  }
   const guardTaskChat = (taskId: string, conversationId: string): void => {
     if (conversations.get(conversationId).taskId !== taskId) throw new Rejection('task-conversation')
     guardChatChanges(conversationId)
@@ -344,7 +415,7 @@ export function createRpcHandlers(
     }
     return conversationId ? userActed(conversationId, () => service.resumeChat(id, allowBypass, true)) : service.resumeChat(id, allowBypass, true)
   }
-  const sendUserMessage = ({ id, text, images, queue, steer, ref, references, deliveryAttempt }: RpcParsedParams<'conversations.send'>, beforeSend?: () => void) => {
+  const sendUserMessage = ({ id, text, images, queue, steer, ref, references, deliveryAttempt }: RpcParsedParams<'conversations.send'>, beforeSend?: () => void | Promise<void>, phoneFiles?: PhoneFileProof) => {
     notChannel(id)
     let repair: ReturnType<NonNullable<typeof sources.automatic>['beforeUserReply']>
     return userSent(id, async () => {
@@ -353,14 +424,14 @@ export function createRpcHandlers(
       if (steer && !queue && (parentConversationId || squadRunId)) {
         profiles?.guardUser(id)
         squads?.guardUser(id)
-        await conversations.steer(id, text, images, ref, references, deliveryAttempt)
+        await conversations.steer(id, text, images, ref, references, deliveryAttempt, phoneFiles ? () => verifyPhoneFileProof(id, phoneFiles) : beforeSend)
       } else {
         profiles?.guardUser(id, true)
         squads?.guardUser(id, true)
         const messageRef = ref ?? randomUUID()
         repair = sources.automatic?.beforeUserReply(id, text, messageRef, !queue && !steer)
         try {
-          await conversations.send(id, text, images, queue, steer, messageRef, references, true, beforeSend, deliveryAttempt)
+          await conversations.send(id, text, images, queue, steer, messageRef, references, true, beforeSend, deliveryAttempt, phoneFiles)
         } catch (error) {
           repair?.(false)
           throw error
@@ -817,14 +888,42 @@ export function createRpcHandlers(
       return { owns: await conversationOwnsProcess((params) => sessions.request('processUnder', params), id, pid, stageId) }
     },
     'conversations.helper': ({ id }) => conversations.helper(id),
-    'conversations.create': ({ agent, projectPaths, worktree, branch, allowBypass, permissionMode, model, effort, deferStart, deferWorkspace, helperOf, modelProvider, profileId, account }, connection) => {
+    'conversations.create': (options, connection) => {
+      const { agent, projectPaths, worktree, branch, allowBypass, permissionMode, model, effort, deferStart, deferWorkspace, helperOf, modelProvider, profileId, account, firstMessageRef } = options
       if (connection.mobile && (helperOf || profileId)) throw new Rejection('mobile-project-not-recent', 'pick a recent project')
+      if (firstMessageRef && (!connection.mobile || !worktree || !deferStart || deferWorkspace || branch)) {
+        throw new Rejection('invalid-params', 'Original project files require a deferred phone chat in a new worktree.')
+      }
       requireRecentForPhone(connection, projectPaths)
       const profile = profileId ? profileService().get(profileId) : undefined
       if (profile && (profile.agent !== agent || helperOf)) throw new Rejection('invalid-params', '智能体配置与会话不匹配')
+      const firstFile = firstMessageRef && connection.mobile ? {
+        ref: firstMessageRef, deviceId: connection.mobile.deviceId, pairedAt: mobileService().operatingPairing(connection.mobile.deviceId)
+      } : undefined
       return conversations.create(agent, projectPaths, allowBypass, { permissionMode: profile?.capability === 'readOnly' ? agentDescriptor(agent).readOnlyMode : permissionMode,
         model: model ?? profile?.model ?? undefined, effort: effort ?? profile?.effort ?? undefined, worktree, branch, deferStart, deferWorkspace, helperOf,
-        modelProvider: profile?.modelProvider ?? modelProvider, profile, ...(account ? { account } : {}) })
+        modelProvider: profile?.modelProvider ?? modelProvider, profile, ...(account ? { account } : {}) }, null, undefined, null, null, firstFile)
+    },
+    'conversations.searchProjectFiles': ({ scope, query }, connection) => searchScopedFiles(scopedProjects(scope, connection).roots, query),
+    'conversations.validateProjectFiles': async ({ scope, workspace, firstMessage, targets }, connection) => {
+      const fileScope = (): { roots: readonly string[]; workspace: string | undefined; alias?: string } => {
+        const current = scopedProjects(scope, connection)
+        if (!firstMessage) return current
+        if (scope.kind !== 'conversation' || !connection.mobile || targets.some(({ relative }) => relative !== null)) {
+          return { ...current, roots: [] }
+        }
+        const { deviceId } = connection.mobile
+        const first = { deviceId, pairedAt: mobileService().operatingPairing(deviceId), ref: firstMessage.ref }
+        const root = phoneFileSourceRoot(firstMessage.source, current.workspace ?? '', current.roots, first, conversations.phoneFileOrigin(scope.id))
+        return root ? { ...current, roots: [root] } : { ...current, alias: firstMessage.source }
+      }
+      const before = fileScope()
+      if (workspace !== undefined && workspace !== before.workspace) return { status: 'workspace-changed' }
+      const status = await validateScopedFiles(before.roots, before.workspace, targets, before.alias)
+      const after = fileScope()
+      if (before.workspace !== after.workspace || before.alias !== after.alias || before.roots.length !== after.roots.length ||
+        before.roots.some((root, index) => root !== after.roots[index])) return { status: 'workspace-changed' }
+      return { status }
     },
     'conversations.chatCatalog': ({ agent, modelProvider, refresh }, connection) => conversations.chatCatalog(agent, modelProvider, !connection.mobile && refresh),
     'conversations.chatCatalogProblem': ({ agent }) => conversations.chatCatalogProblem(agent),
@@ -873,17 +972,31 @@ export function createRpcHandlers(
     // A mode the user picks is theirs to answer for: a run nobody watched stops answering for them.
     'conversations.setModelProvider': ({ id, modelProvider }) => { notChannel(id); profiles?.guardUser(id, true); squads?.guardUser(id, true); return conversations.setModelProvider(id, modelProvider) },
     'conversations.setAccount': ({ id, account }) => { notChannel(id); profiles?.guardUser(id, true); squads?.guardUser(id, true); return conversations.setAccount(id, account) },
-    'conversations.setOption': async ({ id, option, value }) => { notChannel(id); profiles?.guardUser(id, true); squads?.guardUser(id, true); if (option === 'permissionMode') conversations.attend(id); await conversations.setOption(id, option, value); return OK },
+    'conversations.setOption': async ({ id, option, value }, connection) => {
+      notChannel(id)
+      profiles?.guardUser(id, true)
+      squads?.guardUser(id, true)
+      if (option === 'permissionMode') {
+        if (connection.mobile && value === 'bypass' && conversations.get(id).taskId) confirmPhoneBypass(id)
+        conversations.attend(id)
+      }
+      await conversations.setOption(id, option, value)
+      return OK
+    },
     'conversations.send': (params, connection) => {
+      const { id } = params
       const check = () => {
-        const { taskId } = conversations.get(params.id)
-        if (taskId && service.isLaunching(taskId) && service.get(taskId).sourceInvestigationConversationId === params.id) {
+        const { taskId } = conversations.get(id)
+        if (taskId && service.isLaunching(taskId) && service.get(taskId).sourceInvestigationConversationId === id) {
           throw new Rejection('run-in-progress')
         }
-        if (connection.mobile) taskChatReadyForPhone(params.id)
+        if (connection.mobile) taskChatReadyForPhone(id)
       }
       check()
-      return sendUserMessage(params, check)
+      if (!connection.mobile) return sendUserMessage(params, check)
+      const proof = params.projectFileVerification || params.references?.some(({ target }) => target.kind === 'file' || target.kind === 'directory')
+        ? phoneFileProof(params, connection.mobile.deviceId) : undefined
+      return sendUserMessage(params, check, proof)
     },
     'conversations.moveQueued': ({ id, ref, direction }) => { notChannel(id); conversations.moveQueued(id, ref, direction); return OK },
     'conversations.cancelQueued': ({ id, ref, requireQueued }) => { notChannel(id); conversations.cancelQueued(id, ref, requireQueued); return OK },

@@ -328,6 +328,13 @@ export class MobileService {
 
   // system.hello from the gateway, for one phone: from here on core holds the connection to what
   // that device may do. A device revoked meanwhile is refused, and the gateway closes the link.
+  // Deferred work still belongs to the pairing that authorized it.
+  operatingPairing(deviceId: string): number {
+    const device = this.store.device(deviceId)
+    if (device?.access !== 'operate') throw new Rejection('mobile-not-allowed', 'This phone can no longer operate the conversation.')
+    return device.pairedAt
+  }
+
   authorize(connection: Connection, deviceId: string): void {
     const device = this.store.device(deviceId)
     if (!device) throw new Rejection('mobile-device-unknown', `no device ${deviceId}`)

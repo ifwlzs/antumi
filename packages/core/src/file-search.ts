@@ -1,6 +1,8 @@
-import { readdir } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { constants, type BigIntStats } from 'node:fs'
+import { access, open, opendir, readdir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { MAX_FILE_MATCHES, type ProjectFileMatch } from '@antumi/protocol'
+import { MAX_FILE_MATCHES, type ProjectFileMatch, type ProjectFileTarget, type RpcResult, type ScopedProjectFileMatch } from '@antumi/protocol'
 import { gitOrNull } from './git-changes'
 
 const MAX_MATCHES = 20
@@ -55,6 +57,143 @@ export async function searchFiles(roots: readonly string[], query: string): Prom
     .map((each) => each.match)
     .filter((match) => !seen.has(match.path) && seen.add(match.path))
     .slice(0, MAX_FILE_MATCHES)
+}
+
+function resolvedPath(file: string, platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return path.posix.resolve(file)
+  return path.win32.resolve(file).replace(/^[A-Z](?=:)/, (drive) => drive.toLowerCase())
+}
+
+// Windows can have case-sensitive directories. Only the drive letter ignores case.
+export function pathIsWithin(root: string, file: string, platform: NodeJS.Platform = process.platform): boolean {
+  const sep = platform === 'win32' ? path.win32.sep : path.posix.sep
+  const folder = resolvedPath(root, platform)
+  const prefix = folder.endsWith(sep) ? folder : folder + sep
+  const target = resolvedPath(file, platform)
+  return target.length > prefix.length && target.startsWith(prefix)
+}
+
+export function matchesWorkspaceFile(workspace: string, relative: string, file: string, platform: NodeJS.Platform = process.platform): boolean {
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  const components = relative.split(platform === 'win32' ? /[\\/]/ : '/')
+  return !relative.includes('\0') && !paths.parse(relative).root && !components.includes('..') &&
+    resolvedPath(paths.resolve(workspace, relative), platform) === resolvedPath(file, platform)
+}
+
+function fileIdentity(real: string, info: BigIntStats): string | null {
+  if (info.ino === 0n || info.birthtimeNs === 0n) return null
+  // Content edits do not change the referenced object. The birth time also guards against reused inodes.
+  return createHash('sha256').update(JSON.stringify([real, String(info.dev), String(info.ino), String(info.birthtimeNs)])).digest('hex').slice(0, 32)
+}
+
+type Verification = RpcResult<'conversations.validateProjectFiles'>['status']
+type FileProblem = Exclude<Verification, 'valid' | 'workspace-changed'>
+
+function fileProblem(error: unknown): FileProblem {
+  if (!(error instanceof Error) || !('code' in error)) return 'unknown'
+  if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return 'missing'
+  if (error.code === 'EACCES' || error.code === 'EPERM') return 'denied'
+  return 'unknown'
+}
+
+async function readRoot(root: string) {
+  try {
+    const real = await realpath(root)
+    const info = await stat(real, { bigint: true })
+    if (!info.isDirectory()) return { problem: 'changed' as const }
+    return { real, identity: fileIdentity(real, info) }
+  } catch (error) {
+    return { problem: fileProblem(error) }
+  }
+}
+
+async function readTarget(root: string, target: Pick<ProjectFileMatch, 'path' | 'kind'>) {
+  try {
+    const real = await realpath(target.path)
+    if (!pathIsWithin(root, real)) return { problem: 'outside' as const }
+    const info = await stat(real, { bigint: true })
+    const identity = fileIdentity(real, info)
+    const unchanged = async () => {
+      const current = await realpath(target.path)
+      return current === real && fileIdentity(current, await stat(current, { bigint: true })) === identity
+    }
+    if (target.kind === 'directory') {
+      if (!info.isDirectory()) return { problem: 'changed' as const }
+      const dir = await opendir(real)
+      await dir.close()
+      if (process.platform !== 'win32') await access(real, constants.X_OK)
+      return await unchanged() ? { identity } : { problem: 'changed' as const }
+    }
+    if (!info.isFile()) return { problem: 'changed' as const }
+    const mode = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
+    const file = await open(real, mode)
+    try {
+      const readable = await file.stat({ bigint: true })
+      if (!readable.isFile() || fileIdentity(real, readable) !== identity || !await unchanged()) return { problem: 'changed' as const }
+      return { identity }
+    } finally {
+      await file.close()
+    }
+  } catch (error) {
+    return { problem: fileProblem(error) }
+  }
+}
+
+// Search results may include tracked symlinks or paths that disappeared since the cached listing.
+export async function searchScopedFiles(roots: readonly string[], query: string): Promise<ScopedProjectFileMatch[]> {
+  const matches = await searchFiles(roots, query)
+  const resolved = new Map(roots.map((root) => [root, readRoot(root)]))
+  const picked = await Promise.all(matches.map(async (match) => {
+    const root = await resolved.get(match.root)
+    if (!root || root.problem) return null
+    const target = await readTarget(root.real, match)
+    if (target.problem) return null
+    return root.identity && target.identity ? { ...match, identity: root.identity + target.identity } : match
+  }))
+  return picked.filter((match) => match !== null)
+}
+
+export async function validateScopedFiles(roots: readonly string[], workspace: string | undefined, targets: readonly ProjectFileTarget[], alias?: string): Promise<Verification> {
+  if (alias !== undefined && (!path.isAbsolute(alias) || alias.includes('\0'))) return 'outside'
+  const resolved = new Map<string, ReturnType<typeof readRoot>>()
+  let aliasRoot: ReturnType<typeof readRoot> | undefined
+  for (const target of targets) {
+    if (!path.isAbsolute(target.path) || target.path.includes('\0')) return 'outside'
+    if (target.relative !== null && (!workspace || !matchesWorkspaceFile(workspace, target.relative, target.path))) return 'workspace-changed'
+    if (alias !== undefined && (target.relative !== null || !pathIsWithin(alias, target.path))) return 'outside'
+    const candidates = alias === undefined ? roots.filter((root) => pathIsWithin(root, target.path)) : roots
+    if (!candidates.length) return 'outside'
+    const aliased = alias === undefined ? null : await (aliasRoot ??= readRoot(alias))
+    if (aliased && !aliased.identity) return 'outside'
+    let status: Verification = aliased ? 'outside' : 'changed'
+    for (const candidate of candidates) {
+      let root = resolved.get(candidate)
+      if (!root) {
+        root = readRoot(candidate)
+        resolved.set(candidate, root)
+      }
+      const location = await root
+      // An alias must resolve to the same directory as an approved root.
+      if (aliased && aliased.identity !== location.identity) continue
+      if (location.problem) { status = location.problem; continue }
+      if (!location.identity) { status = 'unknown'; continue }
+      // If an approved root itself has been swapped, don't resolve targets below its new location.
+      if (location.identity !== target.identity.slice(0, 32)) { status = 'changed'; continue }
+      const current = await readTarget(location.real, target)
+      status = current.problem ?? (!current.identity ? 'unknown' : location.identity + current.identity === target.identity ? 'valid' : 'changed')
+      if (status === 'valid') {
+        const latest = await readRoot(candidate)
+        status = latest.problem ?? (!latest.identity ? 'unknown' : latest.identity === location.identity ? 'valid' : 'changed')
+      }
+      if (status === 'valid' && alias !== undefined) {
+        const latest = await readRoot(alias)
+        if (latest.identity !== location.identity) status = 'changed'
+      }
+      break
+    }
+    if (status !== 'valid') return status
+  }
+  return 'valid'
 }
 
 function matchTier(relative: string, needle: string): number | null {

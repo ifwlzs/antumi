@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Alert, ActivityIndicator, FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { Alert, ActivityIndicator, FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { useKeyboardState, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller'
 import Animated, { useAnimatedStyle } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -12,12 +12,14 @@ import {
 } from '../components/chat'
 import { ChoiceList, Sheet } from '../components/sheet'
 import { EmptyState, IconButton, Muted, Screen, confirmTap, tap } from '../components/ui'
+import { FileMentionInput } from '../components/FileMentionInput'
+import { hasMovedDraftFiles } from '../file-mentions'
 import { t } from '../i18n'
 import { ProviderChoice, useStartOptions } from '../components/pickers'
 import { switchProvider } from '../session'
 import { agentName, effortName, modeName, where } from '../labels'
 import { pop, push, useNavigation } from '../navigation'
-import { canHandOff, canOperate, cancelQueued, EMPTY_DRAFT, interrupt, loadOlder, releaseQueued, restoreDelivery, synchronizeDelivery, submitDraft, setDraft, setDraftText, setOption, unwatch, uploadImage, useSession, viewsOnly, watch } from '../session'
+import { canHandOff, canOperate, cancelQueued, editQueued, EMPTY_DRAFT, interrupt, loadOlder, releaseQueued, restoreDelivery, synchronizeDelivery, submitDraft, setDraft, setOption, unwatch, uploadImage, useSession, viewsOnly, watch } from '../session'
 import { withDeliveries } from '../chat-deliveries'
 import { openRequest } from '../open-request'
 import { showingConversation } from '../push'
@@ -128,6 +130,7 @@ function DeliveryMessage({ item, conversation }: { item: Extract<ChatItem, { kin
 function QueuedMessages({ conversation, state }: { conversation: Conversation; state: StateItem | null }) {
   const theme = useTheme()
   const queue = state?.queue ?? []
+  const queueEdit = useSession((state) => state.welcome?.features.includes('chat-queue-edit-receipt'))
   if (!queue.length) return null
   return (
     <ScrollView style={styles.queue} contentContainerStyle={styles.queueContent} keyboardShouldPersistTaps="handled">
@@ -141,6 +144,7 @@ function QueuedMessages({ conversation, state }: { conversation: Conversation; s
           </View>
           {canOperate() && !conversation.parentConversationId ? <>
             {entry.held ? <Pressable accessibilityRole="button" onPress={() => void releaseQueued(conversation.id, entry.ref)}><Text style={[type.caption, { color: theme.accent }]}>{t('send')}</Text></Pressable> : null}
+            {entry.held && queueEdit ? <Pressable accessibilityRole="button" onPress={() => void editQueued(conversation.id, entry)}><Text style={[type.caption, { color: theme.accent }]}>{t('restoreMessage')}</Text></Pressable> : null}
             <IconButton icon={X} label={t('cancelQueued')} onPress={() => void cancelQueued(conversation.id, entry.ref)} />
           </> : null}
         </View>
@@ -184,8 +188,10 @@ function Composer({ conversation, state, onOptions }: { conversation: Conversati
   const insets = useSafeAreaInsets()
   // Over the keyboard, the navigation bar's inset is the keyboard's own.
   const keyboardOpen = useKeyboardState((state) => state.isVisible)
-  const { text, images } = useSession((s) => s.drafts[conversation.id]) ?? EMPTY_DRAFT
-  const setText = (next: string) => setDraftText(conversation.id, next)
+  const draft = useSession((s) => s.drafts[conversation.id]) ?? EMPTY_DRAFT
+  const { text, images } = draft
+  const projectConflict = hasMovedDraftFiles(draft, conversation.workspacePath)
+  const scope = useMemo(() => ({ kind: 'conversation' as const, id: conversation.id }), [conversation.id])
   const [uploading, setUploading] = useState(false)
   // Only background work left running: the turn is over and a message starts the next one.
   const running = conversationWorking(conversation) && !conversation.chat?.betweenTurns
@@ -203,7 +209,7 @@ function Composer({ conversation, state, onOptions }: { conversation: Conversati
       ? draft : { ...draft, images: [...draft.images, { id: uploaded, width: asset.width, height: asset.height }] })
   }
   const submit = () => {
-    if (empty) return
+    if (empty || projectConflict) return
     confirmTap()
     submitDraft(conversation.id)
   }
@@ -223,14 +229,17 @@ function Composer({ conversation, state, onOptions }: { conversation: Conversati
             {uploading ? <View style={[styles.uploading, { backgroundColor: theme.raised }]}><Muted>…</Muted></View> : null}
           </View>
         ) : null}
-        <TextInput
+        <FileMentionInput
+          key={conversation.id}
+          draftId={conversation.id}
+          scope={scope}
+          cwd={conversation.workspacePath}
+          workspaceKey={JSON.stringify([conversation.workspacePath, conversation.projectPaths, conversation.referencePaths])}
+          agent={conversation.agent}
           style={[type.body, styles.input, { color: theme.text }]}
           placeholder={running ? t('queuePlaceholder') : t('messagePlaceholder')}
-          placeholderTextColor={theme.text3}
-          value={text}
-          onChangeText={setText}
-          multiline
         />
+        {projectConflict ? <Text accessibilityLiveRegion="polite" style={[type.caption, { color: theme.textMuted }]}>{t('fileMentionWorkspaceChanged')}</Text> : null}
         <View style={styles.composerBar}>
           <Pressable accessibilityLabel={t('addImage')} disabled={uploading || images.length >= MAX_CHAT_IMAGES} onPress={() => void pickImage()} style={({ pressed }) => [styles.round, { backgroundColor: theme.raised, opacity: images.length >= MAX_CHAT_IMAGES ? 0.5 : pressed ? 0.7 : 1 }]}>
             <Plus size={19} color={theme.text} />
@@ -247,8 +256,8 @@ function Composer({ conversation, state, onOptions }: { conversation: Conversati
               <Square size={13} color={theme.bg} fill={theme.bg} />
             </Pressable>
           ) : (
-            <Pressable accessibilityLabel={t(running ? 'queueMessage' : 'send')} disabled={empty} onPress={() => void submit()} style={({ pressed }) => [styles.send, { backgroundColor: empty ? theme.sunken : theme.accent, opacity: pressed ? 0.75 : 1 }]}>
-              <ArrowUp size={19} color={empty ? theme.text3 : theme.accentText} strokeWidth={2.5} />
+            <Pressable accessibilityLabel={t(running ? 'queueMessage' : 'send')} disabled={empty || projectConflict} onPress={() => void submit()} style={({ pressed }) => [styles.send, { backgroundColor: empty || projectConflict ? theme.sunken : theme.accent, opacity: pressed ? 0.75 : 1 }]}>
+              <ArrowUp size={19} color={empty || projectConflict ? theme.text3 : theme.accentText} strokeWidth={2.5} />
             </Pressable>
           )}
         </View>

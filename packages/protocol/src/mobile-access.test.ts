@@ -9,6 +9,22 @@ describe('the phone allowlist', () => {
     for (const name of MOBILE_NOTIFICATIONS) expect(isRpcNotificationName(name), name).toBe(true)
   })
 
+  it('allows scoped file searches only on an operating phone', () => {
+    const name = 'conversations.searchProjectFiles'
+    expect(isRpcMethod(name)).toBe(true)
+    if (!isRpcMethod(name)) throw new Error('missing scoped file search')
+    expect(mobileMayCall(name, 'operate')).toBe(true)
+    expect(mobileMayCall(name, 'view')).toBe(false)
+    expect(mobileMayCall('projects.searchFiles', 'operate')).toBe(false)
+    const id = '21d98f36-e912-44ca-b990-bbac0f48895b'
+    const parse = (params: unknown) => rpcSchemas[name].params.safeParse(params).success
+    expect(parse({ scope: { kind: 'new', projectPaths: ['/work'] }, query: '' })).toBe(true)
+    expect(parse({ scope: { kind: 'conversation', id }, query: 'readme' })).toBe(true)
+    expect(parse({ scope: { kind: 'new', projectPaths: [] }, query: '' })).toBe(false)
+    expect(parse({ scope: { kind: 'conversation', id, projectPaths: ['/outside'] }, query: '' })).toBe(false)
+    expect(parse({ scope: { kind: 'conversation', id }, roots: ['/outside'], query: '' })).toBe(false)
+  })
+
   it('keeps WeChat settings and pairing notifications off the phone gateway', () => {
     const methods = Object.keys(rpcSchemas).filter((method): method is RpcMethod => isRpcMethod(method) && method.startsWith('wechatRemote.'))
     expect(methods).toContain('wechatRemote.confirmPairing')

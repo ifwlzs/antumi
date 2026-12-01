@@ -2,7 +2,7 @@ import { stripAnsi } from './ansi-text'
 import { randomUUID } from 'node:crypto'
 import { agentDescriptor, ANTUMI_REQUEST_PREFIX, isAntumiRequest, type AgentKind, type ChatReference, type ChatImage, type ChatItem, type ChatOption, type ChatQueued, type ChatTurnActivity, type Conversation, type ConversationDoing, type ConversationRequest, type FileRewind } from '@antumi/protocol'
 import type { AttachmentStore } from './attachment-store'
-import { NO_FILES_TO_REWIND, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatRecord, type ChatStageOptions, type StageMessage } from './chat-driver'
+import { NO_FILES_TO_REWIND, type ChatAnswer, type ChatDriver, type ChatImageFile, type ChatOutgoing, type ChatRecord, type ChatStageOptions, type PhoneFileProof, type StageMessage } from './chat-driver'
 import { ChatLog, type LoggedRecord } from './chat-log'
 import { canRestoreChatQueueEntry, chatDeliveryStatus, codexSteerRequestId } from './chat-delivery-status'
 import { clip } from './chat-items'
@@ -15,6 +15,7 @@ import type { UsageReport } from './usage-source'
 import type { WireLog } from './wire-log'
 
 const START_TIMEOUT_MS = 30_000
+const QUEUE_FILE_CHECK_MS = 10_000
 const STDERR_TAIL_CHARS = 8 * 1024
 // Ended stages kept rebuilt in memory, most recently read last.
 const HISTORY_CACHE = 20
@@ -31,6 +32,7 @@ export type ChatStage = { conversationId: string; stageId: string; agent: AgentK
 
 // Where a chat stage's news goes: to the clients watching it, and into the conversation's records.
 export type ChatSink = {
+  verifyQueuedFiles?: (stage: ChatStage, proof: PhoneFileProof | null) => Promise<void>
   maySendQueued?: (sessionId: string) => boolean
   // Changed items after their messages have been persisted, for background work on finished rounds.
   settled?(stage: ChatStage, items: ChatItem[]): void
@@ -94,6 +96,8 @@ type Live = ChatStage & {
   watch: TurnWatch | null
   silence: { ref: string; timer: ReturnType<typeof setTimeout>; noticed: boolean } | null
   pendingReceipts: Set<string>
+  phoneFiles: Map<string, QueuedFileProof>
+  checkingQueue: boolean
   // Messages sent into a turn for it alone that the agent has neither taken nor refused yet, by
   // ref, with when each went.
   steers: Map<string, number>
@@ -112,6 +116,21 @@ export function createDriver(stage: ChatStage): ChatDriver {
 }
 
 const ignore = () => {}
+
+type QueuedFileProof = { proof: PhoneFileProof | null; references?: ChatReference[] }
+
+function rememberPhoneFiles(files: Live['phoneFiles'], record: ChatRecord): void {
+  if ((record.dir === 'queue' || record.dir === 'out') && record.ref && record.phoneFiles !== undefined) {
+    files.set(record.ref, { proof: record.phoneFiles, references: record.references })
+  }
+}
+
+function applyRecord(driver: ChatDriver, record: ChatRecord): void {
+  if (record.dir === 'out' && record.dequeue && record.ref) {
+    driver.apply({ dir: 'queue', at: record.at, text: null, ref: record.ref })
+  }
+  driver.apply(record)
+}
 
 type OpenRequest = Extract<ChatItem, { kind: 'approval' | 'question' }>
 
@@ -183,11 +202,13 @@ export class ChatHost {
     const log = ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId)
     const driver = createDriver(stage)
     const { records, end } = log.read()
-    records.forEach((record) => driver.apply(record))
+    records.forEach((record) => applyRecord(driver, record))
     const pendingReceipts = new Set<string>()
+    const phoneFiles = new Map<string, QueuedFileProof>()
     for (const record of records) {
       if (record.dir === 'out' && record.ref && !codexSteerRequestId(record.frame)) pendingReceipts.add(record.ref)
       else if (record.dir === 'receipt' || record.dir === 'undelivered') pendingReceipts.delete(record.ref)
+      rememberPhoneFiles(phoneFiles, record)
     }
     const steers = new Map(records.flatMap((record) => record.dir === 'out' && record.strict && record.ref ? [[record.ref, record.at] as const] : []))
     const live: Live = {
@@ -215,6 +236,8 @@ export class ChatHost {
       watch: null,
       silence: null,
       pendingReceipts,
+      phoneFiles,
+      checkingQueue: false,
       steers,
       steered: false,
       steerSettleUntil: 0,
@@ -405,7 +428,7 @@ export class ChatHost {
     } else {
       driver = createDriver(stage)
       const replayed = driver
-      ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).read().records.forEach((record) => replayed.apply(record))
+      ChatLog.of(this.sessionsRoot, stage.conversationId, stage.stageId).read().records.forEach((record) => applyRecord(replayed, record))
     }
     this.remember(stage.stageId, driver)
     return driver
@@ -430,12 +453,20 @@ export class ChatHost {
     const source = ChatLog.of(this.sessionsRoot, previous.conversationId, previous.stageId)
     const records = source.read().records
     // A stage that lost its session, or whose agent crashed, leaves its queue unsent; held, it waits for the user.
-    if (!records.some((record) => record.dir === 'note' && record.id?.startsWith('send-failed:') || record.dir === 'exit' && record.code !== 0)) return
+    const interrupted = records.some((record) => record.dir === 'note' && record.id?.startsWith('send-failed:') || record.dir === 'exit' && record.code !== 0)
+    const files: Live['phoneFiles'] = new Map()
+    for (const record of records) rememberPhoneFiles(files, record)
+    if (!interrupted && !files.size) return
     const live = this.running(conversationId)
     const state = this.items(previous).find((item) => item.kind === 'state')
     for (const entry of state?.queue ?? []) {
+      const protectedEntry = files.get(entry.ref)
       if (!canRestoreChatQueueEntry(records, entry.ref)) continue
-      this.record(live, { dir: 'queue', at: this.now(), ...entry, held: true })
+      if (!interrupted && !protectedEntry) continue
+      if (!this.queued(live).some((each) => each.ref === entry.ref)) {
+        this.record(live, { dir: 'queue', at: this.now(), ...entry, held: true,
+          ...(protectedEntry ? { phoneFiles: protectedEntry.proof, references: protectedEntry.references } : {}) })
+      }
       source.append([{ dir: 'queue', at: this.now(), ref: entry.ref, text: null }])
     }
     this.history.delete(previous.stageId)
@@ -445,21 +476,22 @@ export class ChatHost {
   // While a turn runs: with steer, the message goes into it (an agent that takes none rejects);
   // with queue, it waits its turn behind any already waiting. Idle, it starts a turn either way.
   // A caller that names the message's ref sends it at most once per stage: again, it is a no-op.
-  async send(conversationId: string, text: string, images: readonly ChatImage[] = [], queue = false, steer = false, ref: string = randomUUID(), references?: ChatReference[], deliveryAttempt?: string, literalSlashPrompt?: boolean): Promise<void> {
+  async send(conversationId: string, text: string, images: readonly ChatImage[] = [], queue = false, steer = false, ref: string = randomUUID(), references?: ChatReference[], deliveryAttempt?: string, literalSlashPrompt?: boolean, phoneFiles?: PhoneFileProof | null): Promise<void> {
     const live = this.running(conversationId)
     this.assertDelivery(live, ref)
     if (live.driver.items.delivery(ref) === 'submitted') return
     if (live.driver.items.get(`u:${ref}`)) return
     if (this.queued(live).some((entry) => entry.ref === ref)) return
+    if (phoneFiles && (live.agent !== phoneFiles.agent || live.options.cwd !== phoneFiles.workspace)) throw new Rejection('project-file-workspace-changed')
     const busy = inTurn(live.driver)
     if (busy && queue && !steer) {
-      this.enqueue(live, text, images, ref, references, deliveryAttempt, literalSlashPrompt)
+      this.enqueue(live, text, images, ref, references, deliveryAttempt, literalSlashPrompt, phoneFiles)
       return
     }
     const files = this.files(images)
     const outgoing = busy && steer ? live.driver.steer(text, files, references, literalSlashPrompt)
       : live.driver.send(text, files, references, literalSlashPrompt)
-    const sent = this.dispatch(live, outgoing, ref, images, references, false, deliveryAttempt, literalSlashPrompt)
+    const sent = this.dispatch(live, outgoing, ref, images, references, false, deliveryAttempt, literalSlashPrompt, phoneFiles)
     this.flush(live)
     await sent
   }
@@ -539,10 +571,30 @@ export class ChatHost {
   async sendQueued(conversationId: string, ref?: string, now = false): Promise<void> {
     const live = this.running(conversationId)
     if (this.sink.maySendQueued?.(live.sessionId) === false) throw new Rejection('chat-busy', '智能体正在停止，请稍后再发送')
-    const queue = this.queued(live)
+    let queue = this.queued(live)
     const entry = queue.find((each) => ref === undefined || each.ref === ref)
     if (!entry) throw new Rejection('chat-nothing-queued', 'no message is waiting')
     this.assertDelivery(live, entry.ref)
+    const protectedEntry = live.phoneFiles.get(entry.ref)
+    if (protectedEntry) {
+      if (live.checkingQueue) throw new Rejection('chat-busy', 'A queued message is being checked.')
+      live.checkingQueue = true
+      try {
+        await this.verifyQueuedFiles(live, protectedEntry.proof)
+      } catch (error) {
+        this.rejectQueuedFiles(live, entry, protectedEntry, error)
+        this.flush(live)
+        throw error
+      } finally {
+        live.checkingQueue = false
+        // The verified entry is acted on synchronously below; a moved or cancelled one can let the next go.
+        queueMicrotask(() => this.pump(live))
+      }
+      if (!this.canDrain(live) || live.phoneFiles.get(entry.ref) !== protectedEntry) throw new Rejection('chat-busy')
+      queue = this.queued(live)
+      if (!queue.some((each) => each.ref === entry.ref)) throw new Rejection('chat-nothing-queued')
+      this.assertDelivery(live, entry.ref)
+    }
     if (now) {
       if (live.driver.items.get(`u:${entry.ref}`)) {
         this.record(live, { dir: 'queue', at: this.now(), text: null, ref: entry.ref })
@@ -550,24 +602,21 @@ export class ChatHost {
         return
       }
       if (live.driver.activity() !== 'idle' && !live.driver.canSteer()) throw new Rejection('chat-no-steer', 'the agent takes no message into a running turn')
-      this.record(live, { dir: 'queue', at: this.now(), text: null, ref: entry.ref })
+      if (!protectedEntry) this.record(live, { dir: 'queue', at: this.now(), text: null, ref: entry.ref })
       try {
-        const files = this.files(entry.images)
-        const message = inTurn(live.driver) ? live.driver.steer(entry.text, files, entry.references, entry.literalSlashPrompt)
-          : live.driver.send(entry.text, files, entry.references, entry.literalSlashPrompt)
-        const sent = this.dispatch(live, message, entry.ref, entry.images, entry.references, false, entry.deliveryAttempt, entry.literalSlashPrompt)
+        const sent = this.dispatchQueued(live, entry, inTurn(live.driver), protectedEntry, !!protectedEntry)
         this.flush(live)
         await sent
       }
       catch (error) {
-        this.holdQueued(live, entry, queue)
+        if (!protectedEntry || this.queued(live).some((each) => each.ref === entry.ref)) this.holdQueued(live, entry, queue)
         this.flush(live)
         throw error
       }
       return
     }
     this.record(live, { dir: 'queue', at: this.now(), text: null, ref: entry.ref, release: true })
-    this.pump(live)
+    this.pump(live, protectedEntry ? entry.ref : undefined)
     this.flush(live)
   }
 
@@ -590,8 +639,8 @@ export class ChatHost {
     if (changed.length) this.sink.items(stage.conversationId, changed)
   }
 
-  private enqueue(live: Live, text: string, images: readonly ChatImage[], ref: string, references?: ChatReference[], deliveryAttempt?: string, literalSlashPrompt?: boolean): void {
-    this.record(live, { dir: 'queue', at: this.now(), text, ref, deliveryAttempt, ...(literalSlashPrompt !== undefined ? { literalSlashPrompt } : {}), ...(images.length ? { images: [...images] } : {}), ...(references?.length ? { references } : {}) })
+  private enqueue(live: Live, text: string, images: readonly ChatImage[], ref: string, references?: ChatReference[], deliveryAttempt?: string, literalSlashPrompt?: boolean, phoneFiles?: PhoneFileProof | null): void {
+    this.record(live, { dir: 'queue', at: this.now(), text, ref, deliveryAttempt, ...(phoneFiles !== undefined ? { phoneFiles } : {}), ...(literalSlashPrompt !== undefined ? { literalSlashPrompt } : {}), ...(images.length ? { images: [...images] } : {}), ...(references?.length ? { references } : {}) })
     this.pump(live)
     this.flush(live)
   }
@@ -609,7 +658,8 @@ export class ChatHost {
     live.log.append([record])
     if (record.dir === 'out' && record.ref && !codexSteerRequestId(record.frame)) live.pendingReceipts.add(record.ref)
     else if (record.dir === 'receipt' || record.dir === 'undelivered') live.pendingReceipts.delete(record.ref)
-    live.driver.apply(record)
+    rememberPhoneFiles(live.phoneFiles, record)
+    applyRecord(live.driver, record)
     live.lastActive = record.at
   }
 
@@ -836,14 +886,30 @@ export class ChatHost {
 
   // Sends what the driver says is owed (the handshake, say), and a queued message the agent can
   // now take. Each goes into the log before it goes out, so none is sent twice.
-  private pump(live: Live): void {
+  private pump(live: Live, verifiedRef?: string): void {
     if (this.lives.get(live.sessionId) !== live) return
     for (const frame of live.driver.due()) {
       void this.write(live, frame).catch(ignore)
     }
-    if (this.sink.maySendQueued?.(live.sessionId) === false) return
+    if (live.checkingQueue || !this.canDrain(live)) return
     const queued = live.driver.queuedToSend()
     if (!queued) return
+    const protectedEntry = live.phoneFiles.get(queued.ref)
+    if (protectedEntry && verifiedRef !== queued.ref) {
+      live.checkingQueue = true
+      void this.verifyQueuedFiles(live, protectedEntry.proof).then(() => {
+        live.checkingQueue = false
+        const stillNext = live.driver.queuedToSend()?.ref === queued.ref && live.phoneFiles.get(queued.ref) === protectedEntry
+        this.pump(live, stillNext ? queued.ref : undefined)
+        this.flush(live)
+      }, (error: unknown) => {
+        live.checkingQueue = false
+        this.rejectQueuedFiles(live, queued, protectedEntry, error)
+        this.pump(live)
+        this.flush(live)
+      }).catch(ignore)
+      return
+    }
     const queue = this.queued(live)
     try {
       this.assertDelivery(live, queued.ref)
@@ -852,12 +918,50 @@ export class ChatHost {
         this.pump(live)
         return
       }
-      void this.dispatch(live, live.driver.send(queued.text, this.files(queued.images), queued.references, queued.literalSlashPrompt), queued.ref, queued.images, queued.references, false, queued.deliveryAttempt, queued.literalSlashPrompt).catch(ignore)
+      void this.dispatchQueued(live, queued, false, protectedEntry).catch(ignore)
     } catch (error) {
       // Keep the message and its attachments for an explicit retry, including offline sends.
       this.holdQueued(live, queued, queue)
       this.record(live, { dir: 'note', at: this.now(), level: 'error', text: `排队的消息没能发出：${error instanceof Error ? error.message : String(error)}` })
     }
+  }
+
+  private canDrain(live: Live): boolean {
+    return this.lives.get(live.sessionId) === live && this.sink.maySendQueued?.(live.sessionId) !== false
+  }
+
+  private async verifyQueuedFiles(live: Live, proof: PhoneFileProof | null): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      if (!this.sink.verifyQueuedFiles) throw new Rejection('project-file-unknown')
+      await Promise.race([
+        this.sink.verifyQueuedFiles(live, proof),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Rejection('project-file-unknown', 'Checking the queued file references timed out.')), QUEUE_FILE_CHECK_MS)
+        })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private rejectQueuedFiles(live: Live, message: Omit<ChatQueued, 'held'>, checked: QueuedFileProof, error: unknown): void {
+    if (this.lives.get(live.sessionId) !== live || live.phoneFiles.get(message.ref) !== checked) return
+    const current = this.queued(live).find((entry) => entry.ref === message.ref)
+    if (!current) return
+    this.record(live, { dir: 'queue', at: this.now(), ...current, references: checked.references, phoneFiles: checked.proof, held: true })
+    this.record(live, { dir: 'note', at: this.now(), id: `queued-files:${message.ref}`, level: 'warning',
+      text: `排队的文件引用消息已保留，请检查文件和工作区后重新发送。
+${error instanceof Error ? error.message : String(error)}` })
+  }
+
+  private dispatchQueued(live: Live, entry: Omit<ChatQueued, 'held'>, steer: boolean, checked?: QueuedFileProof, dequeue = false): Promise<unknown> {
+    const files = this.files(entry.images)
+    const references = checked ? checked.references : entry.references
+    const message = steer ? live.driver.steer(entry.text, files, references, entry.literalSlashPrompt)
+      : live.driver.send(entry.text, files, references, entry.literalSlashPrompt)
+    // The out record doubles as the durable dequeue for a verified prompt.
+    return this.dispatch(live, message, entry.ref, entry.images, references, false, entry.deliveryAttempt, entry.literalSlashPrompt, checked?.proof, dequeue)
   }
 
   private write(live: Live, frame: unknown, ref?: string): Promise<unknown> {
@@ -874,13 +978,13 @@ export class ChatHost {
   }
 
   // Logged and applied before it is written, so a crash in between cannot send it twice.
-  private dispatch(live: Live, message: ChatOutgoing, ref?: string, images: readonly ChatImage[] = [], references?: ChatReference[], strict = false, deliveryAttempt?: string, literalSlashPrompt?: boolean): Promise<unknown> {
+  private dispatch(live: Live, message: ChatOutgoing, ref?: string, images: readonly ChatImage[] = [], references?: ChatReference[], strict = false, deliveryAttempt?: string, literalSlashPrompt?: boolean, phoneFiles?: PhoneFileProof | null, dequeue = false): Promise<unknown> {
     // A disconnected daemon must not leave a logged message that deduplication treats as sent.
     this.daemon.assertConnected?.()
     const queue = this.queued(live)
     const queued = ref ? queue.find((entry) => entry.ref === ref) : undefined
     if (ref && !inTurn(live.driver)) this.sink.prompt?.(live, ref)
-    this.record(live, { dir: 'out', at: this.now(), frame: message.logged, deliveryAttempt, literalSlashPrompt, ...(ref ? { ref } : {}), ...(images.length ? { images: [...images] } : {}), ...(references?.length ? { references } : {}), ...(strict ? { strict } : {}) })
+    this.record(live, { dir: 'out', at: this.now(), frame: message.logged, deliveryAttempt, literalSlashPrompt, ...(dequeue ? { dequeue } : {}), ...(phoneFiles !== undefined ? { phoneFiles } : {}), ...(ref ? { ref } : {}), ...(images.length ? { images: [...images] } : {}), ...(references?.length ? { references } : {}), ...(strict ? { strict } : {}) })
     if (strict && ref) {
       live.steers.set(ref, this.now())
       this.flushAfter(live, STEER_TIMING.answerMs)

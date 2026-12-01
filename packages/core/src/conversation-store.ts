@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { PhoneFileOrigin } from './phone-file-scope'
 import { AgentKind, AgentProfile, ChatContextUse, Conversation, ConversationChannel, ConversationMessage, ConversationStage, ProviderRoute, TaskSource } from '@antumi/protocol'
 
 const lastEnded = (column: string) => `(SELECT ${column} FROM conversation_stages
@@ -124,6 +125,15 @@ export class ConversationStore {
   get(id: string): Conversation | null {
     const row = this.db.prepare(`${SELECT} WHERE id = ?`).get(id)
     return row ? conversation(row) : null
+  }
+
+  setPhoneFileOrigin(id: string, origin: PhoneFileOrigin): void {
+    this.db.prepare('INSERT INTO phone_file_origins (conversation_id, origin) VALUES (?, ?)').run(id, JSON.stringify(origin))
+  }
+
+  phoneFileOrigin(id: string): PhoneFileOrigin | null {
+    const row = this.db.prepare('SELECT origin FROM phone_file_origins WHERE conversation_id = ?').get(id)
+    return typeof row?.origin === 'string' ? PhoneFileOrigin.parse(JSON.parse(row.origin)) : null
   }
 
   create(

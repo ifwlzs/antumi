@@ -12,7 +12,8 @@ import { ALLOW_SITE_ALWAYS, MEMORY_NOTE_TOOL, canReuseConversation, DEFAULT_ACCO
 import { channelPrompt } from './channel-prompt'
 import type { RunMeasure } from './agent-run-store'
 import type { AttachmentStore } from './attachment-store'
-import { isLiteralSlashPrompt, NO_FILES_TO_REWIND, WHOLE_SESSION_FORK, type ChatAnswer, type StageMessage } from './chat-driver'
+import type { PhoneFirstFile } from './phone-file-scope'
+import { isLiteralSlashPrompt, NO_FILES_TO_REWIND, WHOLE_SESSION_FORK, type ChatAnswer, type StageMessage, type PhoneFileProof } from './chat-driver'
 import { catalogOf, probeChatCatalog, probeChatCommands } from './chat-catalog'
 import { ChatHost, type ChatStage } from './chat-host'
 import { ChatLog, type LoggedRecord } from './chat-log'
@@ -234,6 +235,17 @@ export class ConversationService {
 
   setGitGuard(guard: (dirs: readonly string[]) => Promise<void>): void { this.gitGuard = guard }
   private worktreeSetup: Pick<WorktreeSetup, 'requireTrusted' | 'setUp'> | null = null
+  phoneFileOrigin(id: string) { return this.store.phoneFileOrigin(id) }
+
+  private verifyPhoneFiles?: (id: string, proof: PhoneFileProof) => Promise<void>
+
+  setPhoneFileVerifier(verify: (id: string, proof: PhoneFileProof) => Promise<void>): void { this.verifyPhoneFiles = verify }
+
+  private async checkPhoneFiles(id: string, proof: PhoneFileProof | null): Promise<void> {
+    if (!proof || !this.verifyPhoneFiles) throw new Rejection('project-file-unknown', 'The queued file references could not be verified.')
+    await this.verifyPhoneFiles(id, proof)
+  }
+
   setWorktreeSetup(setup: Pick<WorktreeSetup, 'requireTrusted' | 'setUp'>): void { this.worktreeSetup = setup }
 
   // start: the project's head once a branch was checked out in it, where the conversation's work now begins.
@@ -320,6 +332,11 @@ export class ConversationService {
     this.worktreesRoot = worktreesRoot === null ? null : worktreeRoots(worktreesRoot)
     this.titles = new ConversationTitles(store, (conversation) => this.changed(conversation))
     this.chats = new ChatHost(daemon, sessionsRoot, attachments, {
+      verifyQueuedFiles: async (stage, proof) => {
+        if (proof && (stage.agent !== proof.agent || stage.options.cwd !== proof.workspace)) throw new Rejection('project-file-workspace-changed')
+        await this.gitGuard?.(this.get(stage.conversationId).projectPaths)
+        await this.checkPhoneFiles(stage.conversationId, proof)
+      },
       settled: (stage, items) => this.titles.observe(stage.conversationId, items),
       turnFailed: (stage, turn) => {
         const conversation = this.store.get(stage.conversationId)
@@ -723,7 +740,8 @@ export class ConversationService {
     routine: { id: string; title: string } | null = null,
     id: string = randomUUID(),
     discussion: { id: string; title: string } | null = null,
-    squad: { runId: string; readOnly: boolean; referencePaths?: readonly string[] } | null = null
+    squad: { runId: string; readOnly: boolean; referencePaths?: readonly string[] } | null = null,
+    firstFile?: PhoneFirstFile
   ): Promise<Conversation> {
     if (start.helperOf) {
       const parent = this.get(start.helperOf)
@@ -797,20 +815,32 @@ export class ConversationService {
         if (head) starts[project] = head
       }
     }
-    const created = this.store.create(agent, workspace, projects, id, starts, null, routine, discussion, null, start.investigation ?? null)
-    if (deferredWorkspace) this.store.setWorkspacePreparation(id, { projects: resolved.projects, worktree, ...(branch ? { branch } : {}) })
-    if (start.modelProvider) this.store.setModelProvider(id, start.modelProvider)
-    if (start.profile) this.store.setProfile(id, start.profile, start.parentId ?? null, start.callId ?? null)
-    if (start.readOnly || start.profile?.capability === 'readOnly' || start.channel) this.store.setWorkspaceReadOnly(id, true)
-    if (start.channel) this.store.setChannel(id, start.channel)
-    // Named once, by who opened it: no agent is asked to title it.
-    if (start.title) this.store.update(id, { title: start.title, titleLocked: true })
-    if (start.referencePaths?.length) this.store.setReferencePaths(id, start.referencePaths)
-    if (squad) this.store.setSquad(id, squad.runId, squad.readOnly)
-    if (squad?.referencePaths?.length) this.store.setReferencePaths(id, squad.referencePaths)
-    if (allowBypass !== undefined) this.store.setChatOptions(id, { allowBypass })
-    if (permissionMode) this.store.setChatOptions(id, { permissionMode })
-    if (model || effort || start.account) this.store.setChatOptions(id, { [agent]: { model, effort, ...(start.account ? { account: start.account } : {}) } })
+    const save = () => {
+      const created = this.store.create(agent, workspace, projects, id, starts, null, routine, discussion, null, start.investigation ?? null)
+      if (firstFile && worktree && !deferredWorkspace) {
+        this.store.setPhoneFileOrigin(id, { ...firstFile, workspace,
+          projects: picked.flatMap((source, index) => {
+            const checkout = projects[index]
+            return checkout ? [{ source, checkout }] : []
+          })
+        })
+      }
+      if (deferredWorkspace) this.store.setWorkspacePreparation(id, { projects: resolved.projects, worktree, ...(branch ? { branch } : {}) })
+      if (start.modelProvider) this.store.setModelProvider(id, start.modelProvider)
+      if (start.profile) this.store.setProfile(id, start.profile, start.parentId ?? null, start.callId ?? null)
+      if (start.readOnly || start.profile?.capability === 'readOnly' || start.channel) this.store.setWorkspaceReadOnly(id, true)
+      if (start.channel) this.store.setChannel(id, start.channel)
+      // Named once, by who opened it: no agent is asked to title it.
+      if (start.title) this.store.update(id, { title: start.title, titleLocked: true })
+      if (start.referencePaths?.length) this.store.setReferencePaths(id, start.referencePaths)
+      if (squad) this.store.setSquad(id, squad.runId, squad.readOnly)
+      if (squad?.referencePaths?.length) this.store.setReferencePaths(id, squad.referencePaths)
+      if (allowBypass !== undefined) this.store.setChatOptions(id, { allowBypass })
+      if (permissionMode) this.store.setChatOptions(id, { permissionMode })
+      if (model || effort || start.account) this.store.setChatOptions(id, { [agent]: { model, effort, ...(start.account ? { account: start.account } : {}) } })
+      return created
+    }
+    const created = save()
     // The paths as picked, not resolved: the same strings a task stores for them. Not a worktree
     // Antumi laid out for a delegated member (start.unlisted): no one picks that again.
     if (!start.unlisted) this.projects.remember(picked)
@@ -2514,24 +2544,24 @@ export class ConversationService {
 
   // A retry may resume in a new stage; its ref still names the original message. byUser: the user
   // sent it themselves, see setSquadGuard.
-  async send(id: string, text: string, imageIds: readonly string[] = [], queue = false, steer = false, ref?: string, references?: ChatReference[], byUser = false, beforeSend?: () => void, deliveryAttempt?: string): Promise<void> {
+  async send(id: string, text: string, imageIds: readonly string[] = [], queue = false, steer = false, ref?: string, references?: ChatReference[], byUser = false, beforeSend?: () => void | Promise<void>, deliveryAttempt?: string, phoneFiles?: PhoneFileProof): Promise<void> {
     const conversation = this.writable(id)
     if (this.configurationChanges.has(id)) throw new Rejection('chat-busy')
     if (this.preparingOf(conversation)) throw new Rejection('conversation-preparing', 'the issue is still being fetched')
     const writing = this.squadGuard?.(conversation, byUser) ?? null
     if (adapterOf(conversation.agent).turns?.serialized) {
-      return this.serially(id, () => this.sendNow(id, text, imageIds, { queue, steer, writing, beforeSend, deliveryAttempt }, ref, references))
+      return this.serially(id, () => this.sendNow(id, text, imageIds, { queue, steer, writing, beforeSend, deliveryAttempt, phoneFiles }, ref, references))
     }
-    return this.sendNow(id, text, imageIds, { queue, steer, writing, beforeSend, deliveryAttempt }, ref, references)
+    return this.sendNow(id, text, imageIds, { queue, steer, writing, beforeSend, deliveryAttempt, phoneFiles }, ref, references)
   }
 
   // The user's message into the turn a conversation another one manages is running (a delegation's
   // member, a squad's): for that turn alone, refused where it would start one (ChatHost.steerInto).
-  async steer(id: string, text: string, imageIds: readonly string[] = [], ref?: string, references?: ChatReference[], deliveryAttempt?: string): Promise<void> {
+  async steer(id: string, text: string, imageIds: readonly string[] = [], ref?: string, references?: ChatReference[], deliveryAttempt?: string, beforeSend?: () => void | Promise<void>): Promise<void> {
     const conversation = this.writable(id)
     if (this.configurationChanges.has(id)) throw new Rejection('chat-busy')
     this.squadGuard?.(conversation, false)
-    return this.sendNow(id, text, imageIds, { strict: true, deliveryAttempt }, ref, references)
+    return this.sendNow(id, text, imageIds, { strict: true, deliveryAttempt, beforeSend }, ref, references)
   }
 
   // Whether such a message may still change which of the conversation's turns is its last.
@@ -2539,7 +2569,7 @@ export class ConversationService {
 
   // strict: into the running turn or not at all. writing: the members editing the directories it
   // shares, which the message tells its agent of.
-  private async sendNow(id: string, text: string, imageIds: readonly string[], how: { queue?: boolean; steer?: boolean; strict?: boolean; writing?: string[] | null; beforeSend?: () => void; deliveryAttempt?: string; retry?: { literalSlashPrompt: boolean } }, ref?: string, references?: ChatReference[]): Promise<void> {
+  private async sendNow(id: string, text: string, imageIds: readonly string[], how: { queue?: boolean; steer?: boolean; strict?: boolean; writing?: string[] | null; beforeSend?: () => void | Promise<void>; deliveryAttempt?: string; phoneFiles?: PhoneFileProof | null; retry?: { literalSlashPrompt: boolean } }, ref?: string, references?: ChatReference[]): Promise<void> {
     this.gitSending.set(id, (this.gitSending.get(id) ?? 0) + 1)
     try {
       await this.gitGuard?.(this.get(id).projectPaths)
@@ -2552,13 +2582,15 @@ export class ConversationService {
       const message = how.writing?.length ? delegationWritingMessage(how.writing, switched) : switched
       const images = await this.chatImages(imageIds)
       const placed = how.retry && message === text ? references : chatReferencesFor(text, message, references)
+      const verified = how.beforeSend?.()
+      if (verified) await verified
+      if (how.phoneFiles !== undefined) await this.checkPhoneFiles(id, how.phoneFiles)
       // A message written to an agent being stopped would fail its turn when the process goes.
       const sessionId = this.store.get(id)?.sessionId
       if ((sessionId && this.stopping.has(sessionId)) || this.store.pendingLaunch(id)) throw new Rejection('chat-busy', '智能体正在启动或停止，请稍后再发送')
-      how.beforeSend?.()
       if (sessionId) this.readied.delete(sessionId)
       if (how.strict) await this.chats.steerInto(id, message, images, ref, placed, how.deliveryAttempt, literal)
-      else await this.chats.send(id, message, images, how.queue, how.steer, ref, placed, how.deliveryAttempt, literal)
+      else await this.chats.send(id, message, images, how.queue, how.steer, ref, placed, how.deliveryAttempt, literal, how.phoneFiles)
       if (note) this.store.setSwitchedBranches(id, {})
     } finally { const pending = (this.gitSending.get(id) ?? 1) - 1; if (pending) this.gitSending.set(id, pending); else this.gitSending.delete(id) }
   }
@@ -3062,7 +3094,9 @@ export class ConversationService {
         // Old logs can still identify quotes and leading references after removing core's notes.
         const originalText = withoutBranchSwitchNote(withoutDelegationWritingNote(user.text))
         const literalSlashPrompt = literal ?? isLiteralSlashPrompt(originalText, chatReferencesIn(user.text, originalText, user.references))
-        await this.sendNow(id, user.text, user.images.map((image) => image.id), { beforeSend: task?.checkSend, retry: { literalSlashPrompt } }, attemptRef, user.references)
+        const protectedSend = records.findLast((record) => (record.dir === 'out' || record.dir === 'queue') && record.ref === ref && record.phoneFiles !== undefined)
+        const phoneFiles = protectedSend?.dir === 'out' || protectedSend?.dir === 'queue' ? protectedSend.phoneFiles : undefined
+        await this.sendNow(id, user.text, user.images.map((image) => image.id), { beforeSend: task?.checkSend, phoneFiles, retry: { literalSlashPrompt } }, attemptRef, user.references)
       } catch (error) {
         if (error instanceof Rejection && error.reason === 'delivery-uncertain') {
           this.chats.updateNotice(origin, {

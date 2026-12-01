@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -20,6 +20,8 @@ import { ProjectRegistry } from './project-registry'
 import { GitService } from './git-service'
 import { GitFavoriteStore } from './git-favorite-store'
 import { TaskStore } from './task-store'
+import { MobileStore } from './mobile-store'
+import { MobileService } from './mobile-service'
 import { TaskService } from './task-service'
 import { SourceService } from './source-service'
 import { WorktreeService } from './worktree-service'
@@ -34,7 +36,6 @@ import { AgentProfile, ALLOW_SITE_ALWAYS, branchSwitchMessage, parseProcessOwner
 import * as chatCatalog from './chat-catalog'
 import { codex } from './agents/codex/codex-adapter'
 import { launchDir } from './stage-launch'
-
 // The store an image a message names is looked up in; made on the way in.
 function attachmentsAt(root: string): AttachmentStore {
   const dir = path.join(root, 'attachments')
@@ -45,6 +46,7 @@ function attachmentsAt(root: string): AttachmentStore {
 describe('ConversationService', () => {
   let root: string
   let tasks: TaskStore
+  let mobileStore: MobileStore
   let store: ConversationStore
   let projects: ProjectRegistry
   let favorites: GitFavoriteStore
@@ -74,8 +76,9 @@ describe('ConversationService', () => {
     const sources = new SourceService([], undefined!, undefined!, undefined!, taskService, tasks, attachments, undefined!)
     return createRpcHandlers(taskService, service, projects, favorites,
       daemon, undefined!, sources, { store: attachments, uploads: undefined! }, undefined!, worktrees,
-      undefined!, undefined!, undefined!, limits, undefined!, undefined!, undefined!, undefined!, undefined!,
-      undefined!, undefined!, undefined!, undefined!)
+      undefined!, undefined!, undefined!, limits, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!,
+      undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!, undefined!,
+      new MobileService(mobileStore, { dir: path.join(root, 'mobile'), connections: () => [], changed() {} }))
   }
 
   async function withLimits(check: (limits: UsageLimitResumes, schedules: ScheduleService) => Promise<void>) {
@@ -118,6 +121,8 @@ describe('ConversationService', () => {
     root = mkdtempSync(path.join(os.tmpdir(), 'antumi-conversation-'))
     const database = path.join(root, 'antumi.db')
     tasks = new TaskStore(database)
+    mobileStore = new MobileStore(database)
+    for (const id of ['phone', 'fixture']) mobileStore.add({ id, publicKey: id, access: 'operate', name: id, platform: 'android', pairedAt: 1 })
     store = new ConversationStore(database)
     projects = new ProjectRegistry(database)
     favorites = new GitFavoriteStore(database)
@@ -127,6 +132,7 @@ describe('ConversationService', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    mobileStore.close()
     projects.close()
     favorites.close()
     store.close()
@@ -529,6 +535,130 @@ describe('ConversationService', () => {
     expect(service.isGitPending(created.id)).toBe(false)
     expect(daemon.spawns).toHaveLength(0)
   })
+
+  it('verifies a phone file reference after send preparation and before writing to Codex', async () => {
+    const project = path.join(root, 'project')
+    mkdirSync(project)
+    const file = path.join(project, 'fixture.md')
+    writeFileSync(file, 'original')
+    const chat = await codexOpens(service.create('codex', [project], false, { title: 'File reference fixture' }))
+    await withLimits(async (limits) => {
+      const rpc = chatRpc(limits)
+      const phone: Connection = { ...connection, mobile: { access: 'operate', deviceId: 'fixture' } }
+      const scope = { kind: 'conversation', id: chat.id } as const
+      const [picked] = await rpc['conversations.searchProjectFiles']({ scope, query: 'fixture.md' }, phone)
+      expect(picked?.identity).toBeDefined()
+      const target = { kind: 'file', path: picked!.path, relative: picked!.relative } as const
+      const verify = async () => rpc['conversations.validateProjectFiles']({
+        scope, workspace: chat.workspacePath, targets: [{ ...target, identity: picked!.identity! }]
+      }, phone)
+      await expect(verify()).resolves.toEqual({ status: 'valid' })
+      let unblock!: () => void
+      let entered!: () => void
+      const beforeSend = new Promise<void>((resolve) => { unblock = resolve })
+      const preparing = new Promise<void>((resolve) => { entered = resolve })
+      service.setGitGuard(() => { entered(); return beforeSend })
+      const ref = randomUUID()
+      const sends = () => daemon.written(chat.sessionId!).filter((frame) => JSON.stringify(frame).includes('"method":"turn/start"'))
+      const send = rpc['conversations.send']({
+        id: chat.id, ref, text: 'fixture.md',
+        references: [{ start: 0, end: 'fixture.md'.length, target }],
+        projectFileVerification: { workspace: chat.workspacePath, selections: [{ identity: picked!.identity! }] }
+      }, phone)
+      const rejected = expect(send).rejects.toMatchObject({ reason: 'project-file-changed' })
+      await preparing
+      renameSync(file, path.join(project, 'original.md'))
+      writeFileSync(file, 'replacement')
+      expect(sends()).toEqual([])
+      unblock()
+      await rejected
+      expect(sends()).toEqual([])
+      expect(service.sentRef(chat.id, ref, 0)).toBe(false)
+    })
+  })
+
+  it.each(['deleted at natural drain', 'replaced before steer', 'workspace changed after restart', 'stable after restart', 'pairing revoked', 'proof unreadable'])(
+    'revalidates an accepted phone file reference %s', async (scenario) => {
+      const chat = await codexOpens(service.create('codex', []))
+      await withLimits(async (limits) => {
+        const rpc = chatRpc(limits)
+        const phone: Connection = { ...connection, mobile: { deviceId: 'phone', access: 'operate' } }
+        const id = chat.id
+        const sessionId = chat.sessionId!
+        const name = 'fixture-queued.md'
+        const file = path.join(chat.workspacePath, name)
+        writeFileSync(file, 'original')
+        const [picked] = await rpc['conversations.searchProjectFiles']({ scope: { kind: 'conversation', id }, query: name }, phone)
+        expect(picked?.identity).toMatch(/^[a-f0-9]{64}$/)
+        const ref = randomUUID()
+        const deliveryAttempt = randomUUID()
+        const references = [{ start: 0, end: name.length, target: { kind: 'file' as const, path: file, relative: name } }]
+        const image = await attachmentsAt(root).put(pngBytes(2, 2))
+        const message = { id, ref, text: name, references, images: [image.id], queue: true, deliveryAttempt,
+          projectFileVerification: { workspace: chat.workspacePath, selections: [{ identity: picked!.identity! }] } }
+        const records = () => service.stages(id).flatMap((stage) => ChatLog.of(path.join(root, 'sessions'), id, stage.id).read().records)
+        const queue = () => service.chatPage(id).items.findLast((item) => item.kind === 'state')?.queue
+        const writes = () => daemon.writes.filter(({ frame }) => JSON.stringify(frame).includes(name))
+        await service.send(id, 'keep a fixture turn open')
+        daemon.emit(sessionId, { method: 'turn/started', params: { threadId: 'thread-1', turn: { id: 'turn-1' } } })
+        await expect(rpc['conversations.send'](message, phone)).resolves.toEqual({ ok: true })
+        expect(queue()).toMatchObject([{ ref, text: name, held: false, images: [{ id: image.id }], references }])
+        expect(writes()).toHaveLength(0)
+
+        if (scenario === 'deleted at natural drain' || scenario === 'pairing revoked') {
+          if (scenario === 'deleted at natural drain') rmSync(file)
+          else mobileStore.setAccess('phone', 'view')
+          const later = 'later legacy queue message'
+          await service.send(id, later, [], true, false, 'next-legacy')
+          daemon.emit(sessionId, { method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } } })
+          await vi.waitFor(() => expect(daemon.written(sessionId).filter((frame) => JSON.stringify(frame).includes(later))).toHaveLength(1))
+        } else if (scenario === 'replaced before steer') {
+          renameSync(file, file + '.old')
+          writeFileSync(file, 'replacement')
+          await expect(rpc['conversations.sendQueued']({ id, ref, now: true }, phone)).rejects.toMatchObject({ reason: 'project-file-changed' })
+        } else {
+          daemon.exit(sessionId, 1)
+          if (scenario === 'proof unreadable') {
+            const stage = service.stages(id).at(-1)!
+            const log = ChatLog.of(path.join(root, 'sessions'), id, stage.id)
+            const line = log.read().records.find((record) => record.dir === 'queue' && record.ref === ref)
+            expect(line).toMatchObject({ phoneFiles: { workspace: chat.workspacePath } })
+            const lines = readFileSync(log.file, 'utf8').split('\n')
+            const index = lines.findIndex((text) => text.includes(`"ref":"${ref}"`) && text.includes('"phoneFiles":'))
+            expect(index).toBeGreaterThanOrEqual(0)
+            lines[index] = JSON.stringify({ ...line, phoneFiles: { workspace: true } })
+            writeFileSync(log.file, lines.join('\n'))
+          }
+          store.close()
+          store = new ConversationStore(path.join(root, 'antumi.db'))
+          service = serve()
+          const recovery = chatRpc(limits)
+          if (scenario === 'workspace changed after restart') {
+            const other = path.join(root, 'other')
+            mkdirSync(other)
+            writeFileSync(path.join(other, name), 'another checkout')
+            store.moveWorkspace(id, other, [other])
+          }
+          await codexOpens(service.continue(id))
+          const release = () => recovery['conversations.sendQueued']({ id, ref, now: false }, phone)
+          if (scenario === 'stable after restart') {
+            await Promise.allSettled([release(), release()])
+            await vi.waitFor(() => expect(writes()).toHaveLength(1))
+            expect(queue()).toEqual([])
+            expect(records().filter((record) => record.dir === 'out' || record.dir === 'receipt').filter((record) => record.ref === ref).map((record) => record.dir))
+              .toEqual(['out', 'receipt'])
+            return
+          }
+          await expect(release()).rejects.toMatchObject({
+            reason: scenario === 'proof unreadable' ? 'project-file-unknown' : 'project-file-workspace-changed'
+          })
+        }
+        await vi.waitFor(() => expect(queue()).toMatchObject([{ ref, text: name, held: true, images: [{ id: image.id }], references }]))
+        expect(records().filter((record) => (record.dir === 'out' || record.dir === 'receipt') && record.ref === ref)).toEqual([])
+        expect(writes()).toHaveLength(0)
+      }).finally(() => service.stop(chat.id))
+    }
+  )
 
   it('retires a missing daemon session before resuming the same conversation', async () => {
     const first = await service.create('claude', [])

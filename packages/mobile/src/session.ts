@@ -22,13 +22,14 @@ import {
   mergeChatItems,
   prependChatItems,
   replaceChatStage,
-  shiftChatReferences,
   type ChatCatalog,
   type ChatDecision,
   type ChatOption,
+  type ChatQueued,
   type AgentUsage,
   type ChatPermissionMode,
-  type ChatReference,
+  type MentionRange,
+  type ScopedProjectFileMatch,
   type MobileAccess,
   type MobileHello,
   type RpcMethod,
@@ -40,6 +41,7 @@ import {
 } from '@antumi/protocol'
 import { connectMobile, MobileConnectError, type MobileConnection, type MobileWelcome, type NoiseKeyPair } from '@antumi/protocol/mobile'
 import { t } from './i18n'
+import { editDraftText, fileVerificationIssue, firstMessageDraft, hasMovedDraftFiles, hasOutOfScopeDraftFiles, pickedDraftFiles, placeDraftFile, supportsFileVerification, verifyDraftFiles, type DraftReference, type DraftSelection, type FileMentionScope } from './file-mentions'
 import { requestModelCatalog } from './model-catalog'
 import { androidNotices, backgroundService, scheduleLink } from './android-connection'
 import { LiveListUpdates, routeNotification, samePairing, type ConversationNoticeTarget, type NotificationTarget } from './conversation-notifications'
@@ -56,7 +58,8 @@ export type LinkStatus = 'idle' | 'connecting' | 'online' | 'offline' | 'disconn
 export type ChatView = { items: ChatItem[]; before: string | null; truncated: boolean }
 // Images in a draft are already uploaded, so they belong to the computer they went to.
 export type DraftImage = { id: string; width: number; height: number }
-export type Draft = { text: string; images: DraftImage[]; references?: ChatReference[] }
+export type Draft = { text: string; images: DraftImage[]; references?: DraftReference[] }
+export const NEW_CONVERSATION_DRAFT = 'new-conversation'
 export const EMPTY_DRAFT: Draft = { text: '', images: [] }
 
 type State = {
@@ -74,8 +77,10 @@ type State = {
   // Each agent's usage limits on this computer; null until it says, or when it cannot.
   providers: ModelProvider[]
   usage: AgentUsage[] | null
-  // What the user wrote in a chat and has not sent, by conversation, while the app runs.
+  // What the user wrote in a chat and has not sent, by conversation.
   drafts: Record<string, Draft>
+  newProjectPaths: string[] | null
+  firstFileRefs: Record<string, string>
   deliveries: Record<string, ChatDelivery[]>
   // A short message for the user, shown once.
   notice: string | null
@@ -96,6 +101,8 @@ export const useSession = create<State>()(() => ({
   providers: [],
   usage: null,
   drafts: {},
+  newProjectPaths: null,
+  firstFileRefs: {},
   deliveries: {},
   notice: null
 }))
@@ -506,7 +513,7 @@ async function connectComputer(computer: Computer, explicit: boolean): Promise<v
   handshake = abort
   if (switching || explicit) attempt = 0
   if (switching) stopBackground()
-  useSession.setState({ current: computerKey, status: 'connecting', ...(switching ? { welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, deliveries: {} } : {}) })
+  useSession.setState({ current: computerKey, status: 'connecting', ...(switching ? { welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} } : {}) })
   if (switching || explicit) startBackgroundConnection()
   if (switching) {
     watched.clear()
@@ -540,7 +547,7 @@ function revoked(computerKey: string): void {
   stopBackground()
   dropCache(computerKey)
   forgetPush(computerKey)
-  useSession.setState({ status: 'revoked', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, deliveries: {} })
+  useSession.setState({ status: 'revoked', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} })
   void updateComputers((computers) => computers.map((each) => each.key === computerKey ? { ...each, paused: 'revoked' } : each)).catch(() => {})
 }
 
@@ -727,7 +734,7 @@ export async function refresh(): Promise<void> {
     const byId = mergeTasks(tasks)
     useSession.setState({ tasks: byId })
     for (const task of Object.values(byId)) showTaskNotices(task)
-    await Promise.all([...watched].map((id) => loadChat(id)))
+    await Promise.all([...watched].map(async (id) => { await recoverQueuedEdit(id); await loadChat(id) }))
     saveCacheSoon()
   } catch (error) {
     if (connection === link) say(failure(error))
@@ -757,6 +764,7 @@ export async function watch(id: string): Promise<void> {
   if (at >= 0) opened.splice(at, 1)
   opened.push(id)
   try {
+    await recoverQueuedEdit(id)
     await loadChat(id)
     saveCacheSoon()
   } catch (error) {
@@ -814,83 +822,209 @@ async function call<M extends RpcMethod>(method: M, params: RpcParams<M>): Promi
   }
 }
 
+function withDraft(drafts: State['drafts'], id: string, draft: Draft): State['drafts'] {
+  const next = { ...drafts }
+  if (draft.text || draft.images.length) next[id] = draft
+  else delete next[id]
+  return next
+}
+
 // A function of the current draft, so an upload finishing after the chat was left still lands.
-export function setDraft(id: string, change: (draft: Draft) => Draft): void {
-  useSession.setState((state) => {
-    const next = change(state.drafts[id] ?? EMPTY_DRAFT)
-    const drafts = { ...state.drafts }
-    if (next.text || next.images.length > 0) drafts[id] = next
-    else delete drafts[id]
-    return { drafts }
+export function setDraft(id: string, change: (draft: Draft) => Draft): boolean {
+  useSession.setState((state) => ({ drafts: withDraft(state.drafts, id, change(state.drafts[id] ?? EMPTY_DRAFT)) }))
+  return true
+}
+
+export function setDraftText(id: string, text: string, before?: DraftSelection, after?: DraftSelection): void {
+  setDraft(id, (draft) => editDraftText(draft, text, before, after))
+}
+
+export function pickDraftFile(id: string, before: string, range: MentionRange, match: ScopedProjectFileMatch, agent: AgentKind, cwd: string | null): number | null {
+  let caret: number | null = null
+  setDraft(id, (draft) => {
+    if (draft.text !== before || (draft.references?.length ?? 0) >= 1000) return draft
+    const placed = placeDraftFile(draft, range, match, agent, cwd)
+    caret = placed.caret
+    return placed.draft
   })
+  return caret
 }
 
-export function setDraftText(id: string, text: string): void {
-  setDraft(id, (draft) => ({
-    ...draft, text, ...(draft.references ? { references: shiftChatReferences(draft.text, text, draft.references) } : {})
-  }))
-}
-
-// While a turn runs, the message waits its turn (queue); otherwise the agent must be idle.
-export async function send(id: string, text: string, images: readonly string[] = [], queue = false): Promise<boolean> {
-  if (images.length > MAX_CHAT_IMAGES) { say(t('draftImagesFull', { count: MAX_CHAT_IMAGES })); return false }
-  return (await call('conversations.send', { id, text, ref: randomUUID(), ...(images.length ? { images: [...images] } : {}), ...(queue ? { queue: true } : {}) })) !== null
+export async function searchProjectFiles(scope: FileMentionScope, query: string): Promise<ScopedProjectFileMatch[] | null> {
+  const link = connection
+  if (!link || link.welcome.access !== 'operate' || !supportsFileVerification(link.welcome.features)) return null
+  const matches = await link.call('conversations.searchProjectFiles', { scope, query })
+  return connection === link ? matches : null
 }
 
 // Keep requests ordered, including starting a stopped conversation, without holding the input.
 const outgoing = new Map<string, Promise<void>>()
-export function submitDraft(id: string): void {
+const verifyingDrafts = new Set<string>()
+
+function workspaceKey(id: string): string {
+  const chat = useSession.getState().conversations[id]
+  return JSON.stringify(chat && [chat.workspacePath, chat.projectPaths, chat.referencePaths, chat.agent])
+}
+
+function watchDraftAttempt(id: string, draft: Draft, link: MobileConnection, context: () => string, contextChanged: () => string) {
+  const computer = useSession.getState().current
+  const route = useNavigation.getState().stack.at(-1)
+  const initialContext = context()
+  let left = false
+  let problem: string | null = null
+  const stopNavigation = useNavigation.subscribe(({ stack }) => { if (stack.at(-1) !== route) left = true })
+  const stopDraft = useSession.subscribe((state) => {
+    if (state.current !== computer) left = true
+    if (problem || left) return
+    if (context() !== initialContext) problem = contextChanged()
+    else if (state.drafts[id] !== draft) problem = t('fileMentionVerifyDraftChanged')
+  })
+  return {
+    active: () => {
+      if (left) return false
+      if (connection !== link) { say(t('fileMentionVerifyUnknown')); return false }
+      if (problem) { say(problem); return false }
+      return true
+    },
+    stop: () => { stopDraft(); stopNavigation() }
+  }
+}
+
+async function prepareDraftSession(link: MobileConnection, id: string): Promise<boolean> {
+  if (connection !== link) throw new Error(t('offline'))
+  if (link.welcome.access !== 'operate') throw new Error(t('viewOnly'))
+  const { conversations, tasks } = useSession.getState()
+  const conversation = conversations[id]
+  const task = conversation?.taskId ? tasks[conversation.taskId] : undefined
+  const stopped = conversation && (!conversation.sessionId || conversation.chat === null)
+  if (conversation?.taskId && (stopped || conversation.planOnly || (task && task.status !== 'running'))) {
+    if (!link.welcome.features.includes('mobile-task-chat-resume')) throw new Error(t('taskChatUpgrade'))
+    const resumed = await link.call('tasks.resumeChat', { id: conversation.taskId })
+    if (connection !== link) throw new Error(t('offline'))
+    if (resumed.conversationId !== id) throw new Error(t('taskChatOpenFromTask'))
+    useSession.setState((state) => ({ tasks: { ...state.tasks, [resumed.id]: resumed } }))
+    return true
+  }
+  if (stopped) {
+    const resumed = await link.call('conversations.continue', { id })
+    if (connection !== link) throw new Error(t('offline'))
+    useSession.setState((state) => ({ conversations: { ...state.conversations, [id]: resumed } }))
+    return true
+  }
+  return false
+}
+
+export function submitDraft(id: string, first = false): void | Promise<void> {
   const draft = useSession.getState().drafts[id] ?? EMPTY_DRAFT
-  if (!draft.text.trim() && !draft.images.length) return
+  if (verifyingDrafts.has(id) || (!draft.text.trim() && !draft.images.length)) return
   if (draft.images.length > MAX_CHAT_IMAGES) { say(t('draftImagesFull', { count: MAX_CHAT_IMAGES })); return }
   if (viewsOnly()) { say(t('viewOnly')); return }
-  const origin = useSession.getState().current
+  if (!pickedDraftFiles(draft).length) {
+    deliverDraft(id, draft, first)
+    return
+  }
+
+  const link = connection
+  if (!link) { say(t('fileMentionVerifyUnknown')); return }
+  const attempt = watchDraftAttempt(id, draft, link, () => workspaceKey(id), () => t('fileMentionWorkspaceChanged'))
+  verifyingDrafts.add(id)
+  const verify = () => {
+    const { conversations, firstFileRefs } = useSession.getState()
+    return verifyDraftFiles(link, draft, { kind: 'conversation', id }, conversations[id]?.workspacePath, firstFileRefs[id])
+  }
+  return (async () => {
+    try {
+      await outgoing.get(id)
+      if (!attempt.active()) return
+      let issue = await verify()
+      if (!attempt.active()) return
+      if (issue) { say(issue); return }
+      const resumed = await prepareDraftSession(link, id)
+      if (!attempt.active()) return
+      if (resumed) issue = await verify()
+      if (!attempt.active()) return
+      if (issue) { say(issue); return }
+      deliverDraft(id, draft, first, true)
+    } catch (error) {
+      if (attempt.active()) say(failure(error))
+    } finally {
+      attempt.stop()
+      verifyingDrafts.delete(id)
+    }
+  })()
+}
+
+function draftDelivery(draft: Draft, ref: string, phase: ChatDelivery['phase'], uncertain = false): ChatDelivery {
   const text = draft.text.trim()
   const references = chatReferencesIn(draft.text, text, draft.references)
-  const message: ChatDelivery = { ref: randomUUID(), text, images: [...draft.images], ...(references.length ? { references } : {}), at: Date.now(), phase: 'sending', error: null }
+  return { ref, text, images: [...draft.images], ...(references.length ? { references } : {}), at: Date.now(), phase, error: null, uncertain }
+}
+
+function deliverDraft(id: string, draft: Draft, first: boolean, prepared = false): void {
+  const { current: origin, firstFileRefs } = useSession.getState()
+  const fileRef = (first || pickedDraftFiles(draft).some(({ fileSelection }) => fileSelection?.source)) ? firstFileRefs[id] : undefined
+  if (fileRef && outgoing.has(id)) return
+  const message = draftDelivery(draft, fileRef ?? randomUUID(), 'sending')
+  const { text, references } = message
   const link = connection
-  useSession.setState((state) => ({ deliveries: { ...state.deliveries, [id]: [...(state.deliveries[id] ?? []), message] } }))
-  setDraft(id, () => EMPTY_DRAFT)
+  useSession.setState((state) => ({
+    drafts: withDraft(state.drafts, id, EMPTY_DRAFT),
+    deliveries: { ...state.deliveries, [id]: [...(state.deliveries[id] ?? []), message] }
+  }))
   const update = (phase: ChatDelivery['phase'], error: string | null, uncertain = false) => {
     useSession.setState((state) => ({ deliveries: { ...state.deliveries, [id]: reconcileDeliveries((state.deliveries[id] ?? []).map((each) => each.ref === message.ref ? { ...each, phase, error, uncertain } : each), state.chats[id]?.items ?? []) } }))
   }
-  const delivery = (outgoing.get(id) ?? Promise.resolve()).then(async () => {
+  const send = async () => {
     let submitting = false
     try {
       if (!link || connection !== link) throw new Error(t('offline'))
-      if (link.welcome.access !== 'operate') throw new Error(t('viewOnly'))
-      const { conversations, tasks } = useSession.getState()
-      const conversation = conversations[id]
-      const task = conversation?.taskId ? tasks[conversation.taskId] : undefined
-      const stopped = conversation && (!conversation.sessionId || conversation.chat === null)
-      if (conversation?.taskId && (stopped || conversation.planOnly || (task && task.status !== 'running'))) {
-        if (!link.welcome.features.includes('mobile-task-chat-resume')) throw new Error(t('taskChatUpgrade'))
-        const resumed = await link.call('tasks.resumeChat', { id: conversation.taskId })
-        if (connection !== link) throw new Error(t('offline'))
-        if (resumed.conversationId !== id) throw new Error(t('taskChatOpenFromTask'))
-        useSession.setState((state) => ({ tasks: { ...state.tasks, [resumed.id]: resumed } }))
-      } else if (stopped) {
-        const resumed = await link.call('conversations.continue', { id })
-        if (connection !== link) throw new Error(t('offline'))
-        useSession.setState((state) => ({ conversations: { ...state.conversations, [id]: resumed } }))
-      }
+      if (!prepared) await prepareDraftSession(link, id)
       if (connection !== link) throw new Error(t('offline'))
+      const current = useSession.getState().conversations[id]
+      if (current && hasMovedDraftFiles(draft, current.workspacePath)) throw new Error(t('fileMentionWorkspaceChanged'))
+      const files = pickedDraftFiles({ ...draft, text, references })
+      const selections = files.flatMap(({ fileSelection }) => fileSelection
+        ? [{ identity: fileSelection.identity, ...(fileSelection.source ? { source: fileSelection.source } : {}) }]
+        : [])
+      if (files.length && (!current || !supportsFileVerification(link.welcome.features) || selections.length !== files.length)) {
+        throw new Error(t('fileMentionVerifyUnknown'))
+      }
       submitting = true
       await link.call('conversations.send', {
-        id, ref: message.ref, text: message.text, images: message.images.map((image) => image.id), queue: true,
-        ...(message.references?.length && link.welcome.features.includes('chat-references') ? { references: message.references } : {})
+        id, ref: message.ref, text: message.text, images: message.images.map((image) => image.id), ...(!first && !fileRef ? { queue: true } : {}),
+        ...(message.references?.length && link.welcome.features.includes('chat-references') ? {
+          references: message.references.map(({ start, end, target }) => ({ start, end, target }))
+        } : {}),
+        ...(selections.length && current ? { projectFileVerification: { workspace: current.workspacePath, selections } } : {})
       })
-      if (useSession.getState().current === origin) update('sent', null)
+      if (useSession.getState().current === origin) {
+        if (fileRef) useSession.setState(({ firstFileRefs }) => {
+          const next = { ...firstFileRefs }
+          delete next[id]
+          return { firstFileRefs: next }
+        })
+        update('sent', null)
+      }
     } catch (error) {
       if (useSession.getState().current !== origin) return
       const uncertain = submitting && (!(error instanceof RpcError) || error.code === RPC_ERROR.internal || error.reason === 'delivery-uncertain')
-      update('failed', failure(error), uncertain)
-      if (link && !uncertain) {
-        say(failure(error))
-        restoreDelivery(id, message.ref)
+      const reason = error instanceof RpcError ? error.reason : null
+      const status = reason === 'mobile-project-not-recent' ? 'outside' : reason?.startsWith('project-file-') ? reason.slice('project-file-'.length) : null
+      const issue = status ? fileVerificationIssue(status) : failure(error)
+      update('failed', issue, uncertain)
+      if ((link || first) && !uncertain) {
+        say(issue)
+        if ((first || fileRef) && !useSession.getState().drafts[id]) {
+          setDraft(id, () => draft)
+          useSession.setState((state) => ({
+            deliveries: { ...state.deliveries, [id]: (state.deliveries[id] ?? []).filter(({ ref }) => ref !== message.ref) }
+          }))
+        } else restoreDelivery(id, message.ref)
       }
     }
-  }).finally(() => { if (outgoing.get(id) === delivery) outgoing.delete(id) })
+  }
+  const delivery = (prepared ? send() : (outgoing.get(id) ?? Promise.resolve()).then(send))
+    .finally(() => { if (outgoing.get(id) === delivery) outgoing.delete(id) })
   outgoing.set(id, delivery)
 }
 
@@ -906,10 +1040,9 @@ export function restoreDelivery(id: string, ref: string): void {
   const references = [...(draft.references ?? []), ...(message.references ?? []).map((reference) => ({
     ...reference, start: reference.start + prefix.length, end: reference.end + prefix.length
   }))]
-  useSession.setState({
-    drafts: { ...drafts, [id]: { text: prefix + message.text, images, ...(references.length ? { references } : {}) } },
-    deliveries: { ...deliveries, [id]: pending.filter((each) => each.ref !== ref) }
-  })
+  if (setDraft(id, () => ({ text: prefix + message.text, images, ...(references.length ? { references } : {}) }))) {
+    useSession.setState({ deliveries: { ...deliveries, [id]: pending.filter((each) => each.ref !== ref) } })
+  }
 }
 
 export async function synchronizeDelivery(id: string, ref: string): Promise<void> {
@@ -941,7 +1074,60 @@ export async function cancelQueued(id: string, ref: string): Promise<void> {
 }
 
 export async function releaseQueued(id: string, ref: string): Promise<void> {
-  await call('conversations.sendQueued', { id, ref })
+  const link = connection
+  if (!link) { say(t('offline')); return }
+  try {
+    await link.call('conversations.sendQueued', { id, ref })
+  } catch (error) {
+    if (connection !== link) return
+    const reason = error instanceof RpcError ? error.reason : null
+    say(reason?.startsWith('project-file-') ? fileVerificationIssue(reason.slice('project-file-'.length)) : failure(error))
+  }
+}
+
+const queueEdits = new Map<string, { message: ChatQueued; busy: boolean }>()
+
+function queueEditKey(computer: Computer, id: string): string {
+  return `${computer.key}:${computer.pairedAt}:${id}`
+}
+
+async function recoverQueuedEdit(id: string): Promise<void> {
+  const computer = computerOf()
+  const link = connection
+  if (!computer || !link?.welcome.features.includes('chat-queue-edit-receipt') || link.welcome.access !== 'operate') return
+  const key = queueEditKey(computer, id)
+  const edit = queueEdits.get(key)
+  if (!edit || edit.busy) return
+  const { message } = edit
+  edit.busy = true
+  try {
+    await link.call('conversations.cancelQueued', { id, ref: message.ref, requireQueued: true })
+    if (!samePairing({ computer: computer.key, pairedAt: computer.pairedAt, conversation: id }, computerOf() ?? undefined)) return
+    queueEdits.delete(key)
+    if (!useSession.getState().drafts[id]) setDraft(id, () => ({ text: message.text, images: message.images, references: message.references }))
+    else {
+      const delivery: ChatDelivery = { ...message, phase: 'failed', at: Date.now(), error: null }
+      useSession.setState((state) => ({ deliveries: { ...state.deliveries, [id]: [...(state.deliveries[id] ?? []), delivery] } }))
+      say(t('queueEditDraftExists'))
+    }
+  } catch (error) {
+    if (error instanceof RpcError && error.reason === 'chat-nothing-queued') queueEdits.delete(key)
+    if (connection === link) say(failure(error))
+  } finally {
+    edit.busy = false
+    if (connection && connection !== link && watched.has(id)) void recoverQueuedEdit(id)
+  }
+}
+
+export async function editQueued(id: string, message: ChatQueued): Promise<void> {
+  const computer = computerOf()
+  if (!computer || !connection?.welcome.features.includes('chat-queue-edit-receipt')) return
+  const key = queueEditKey(computer, id)
+  if (!queueEdits.has(key)) {
+    if (useSession.getState().drafts[id]) { say(t('queueEditDraftExists')); return }
+    queueEdits.set(key, { message, busy: false })
+  }
+  await recoverQueuedEdit(id)
 }
 
 export async function respond(id: string, requestId: string, decision: ChatDecision, extra: { choice?: string; mode?: ChatPermissionMode; answers?: Record<string, string[]> } = {}): Promise<boolean> {
@@ -1081,22 +1267,82 @@ export async function handOff(id: string, options: {
   return done !== null
 }
 
-// A model or effort left out is the agent's own default. allowBypass as from the computer, which
-// still refuses bypass where its settings have it off.
-export async function startConversation(options: {
-  agent: Conversation['agent']; projectPaths: readonly string[]; worktree: boolean; text: string; images: readonly string[]
-  permissionMode: ChatPermissionMode; model?: string; effort?: string; modelProvider?: string | null
-}): Promise<string | null> {
-  const created = await call('conversations.create', {
-    agent: options.agent, projectPaths: [...options.projectPaths], deferStart: true, allowBypass: true, permissionMode: options.permissionMode,
-    ...(options.modelProvider ? { modelProvider: options.modelProvider } : {}),
-    ...(options.model ? { model: options.model } : {}), ...(options.effort ? { effort: options.effort } : {}), ...(options.worktree ? { worktree: true } : {})
-  })
-  if (!created) return null
-  useSession.setState((state) => ({ conversations: { ...state.conversations, [created.id]: created } }))
-  if (!(await call('conversations.continue', { id: created.id }))) return created.id
-  await send(created.id, options.text, options.images)
-  return created.id
+type NewConversationOptions = {
+  agent: AgentKind; projectPaths: readonly string[]; worktree: boolean; permissionMode: ChatPermissionMode
+  model?: string; effort?: string; modelProvider?: string | null
+}
+
+let creatingConversation = false
+
+export async function startConversation(options: NewConversationOptions): Promise<string | null> {
+  const link = connection
+  if (!link) { say(t('offline')); return null }
+  if (link.welcome.access !== 'operate') { say(t('viewOnly')); return null }
+  const { drafts, newProjectPaths } = useSession.getState()
+  const draft = drafts[NEW_CONVERSATION_DRAFT]
+  if (creatingConversation || !draft?.text.trim()) return null
+  if (draft.images.length > MAX_CHAT_IMAGES) { say(t('draftImagesFull', { count: MAX_CHAT_IMAGES })); return null }
+  const needsVerification = pickedDraftFiles(draft).length > 0
+  if (needsVerification && ((newProjectPaths && JSON.stringify(newProjectPaths) !== JSON.stringify(options.projectPaths)) ||
+    hasOutOfScopeDraftFiles(draft, options.projectPaths))) { say(t('fileMentionProjectChanged')); return null }
+  creatingConversation = true
+  const attempt = watchDraftAttempt(NEW_CONVERSATION_DRAFT, draft, link,
+    () => JSON.stringify(useSession.getState().newProjectPaths ?? options.projectPaths), () => t('fileMentionProjectChanged'))
+  let checkout: ReturnType<typeof watchDraftAttempt> | undefined
+  try {
+    if (needsVerification) {
+      const issue = await verifyDraftFiles(link, draft, { kind: 'new', projectPaths: [...options.projectPaths] })
+      if (!attempt.active()) return null
+      if (issue) { say(issue); return null }
+    }
+    const firstMessageRef = options.worktree && needsVerification ? randomUUID() : undefined
+    const { projectPaths, modelProvider, ...choices } = options
+    const created = await link.call('conversations.create', {
+      ...choices, projectPaths: [...projectPaths], deferStart: true, allowBypass: true,
+      ...(modelProvider ? { modelProvider } : {}),
+      ...(firstMessageRef ? { firstMessageRef } : {})
+    })
+    if (!attempt.active()) return null
+    useSession.setState((state) => ({ conversations: { ...state.conversations, [created.id]: created } }))
+    const transferDraft = (message: Draft) => {
+      const { [NEW_CONVERSATION_DRAFT]: _first, ...remaining } = useSession.getState().drafts
+      useSession.setState((state) => ({
+        drafts: { ...remaining, [created.id]: message },
+        ...(firstMessageRef ? { firstFileRefs: { ...state.firstFileRefs, [created.id]: firstMessageRef } } : {})
+      }))
+    }
+    if (!needsVerification) {
+      transferDraft(draft)
+      submitDraft(created.id, true)
+      return created.id
+    }
+    const startingWorkspace = workspaceKey(created.id)
+    let startError: unknown
+    try { await prepareDraftSession(link, created.id) } catch (error) { startError = error }
+    if (!attempt.active()) return null
+    const ready = useSession.getState().conversations[created.id]
+    if (!ready || workspaceKey(created.id) !== startingWorkspace) { say(t('fileMentionWorkspaceChanged')); return null }
+    const firstDraft = firstMessageDraft(draft, options.projectPaths, ready.workspacePath, ready.agent, ready.projectPaths)
+    if (startError) {
+      say(failure(startError))
+      transferDraft(firstDraft)
+      return created.id
+    }
+    checkout = watchDraftAttempt(NEW_CONVERSATION_DRAFT, draft, link, () => workspaceKey(created.id), () => t('fileMentionWorkspaceChanged'))
+    const issue = await verifyDraftFiles(link, firstDraft, { kind: 'conversation', id: created.id }, ready.workspacePath, firstMessageRef)
+    if (!attempt.active() || !checkout.active()) return null
+    if (issue) { say(issue); return null }
+    transferDraft(firstDraft)
+    deliverDraft(created.id, firstDraft, true, true)
+    return created.id
+  } catch (error) {
+    if (attempt.active()) say(failure(error))
+    return null
+  } finally {
+    attempt.stop()
+    checkout?.stop()
+    creatingConversation = false
+  }
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -1189,7 +1435,7 @@ export async function pair(text: string, onCode: (code: string) => void, route: 
     void updateComputers((computers) => [computer, ...computers.filter((each) => each.key !== code.key)]).catch(() => say(t('settingsSaveFailed')))
     watched.clear()
     opened.length = 0
-    useSession.setState({ current: code.key, status: 'connecting', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, deliveries: {} })
+    useSession.setState({ current: code.key, status: 'connecting', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} })
     startBackgroundConnection()
     if (mayConnect()) void connected(link, computer)
     else {
@@ -1234,7 +1480,7 @@ export async function forget(computerKey: string): Promise<void> {
     clearConversationNotices(computerKey)
     if (current) {
       stopBackground()
-      useSession.setState({ current: null, status: 'idle', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, deliveries: {} })
+      useSession.setState({ current: null, status: 'idle', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} })
     }
     const saved = updateComputers((computers) => computers.filter((each) => each.key !== computerKey))
     try {

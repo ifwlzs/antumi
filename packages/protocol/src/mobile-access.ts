@@ -49,6 +49,8 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   'conversations.translate': 'operate',
   // Only in projects already among the recent ones (core checks the paths), as is the next.
   'conversations.create': 'operate',
+  'conversations.searchProjectFiles': 'operate',
+  'conversations.validateProjectFiles': 'operate',
   // Whether a project is a git repo, for offering a worktree.
   'projects.branches': 'operate',
   // Also only in recent projects, and without a squad (core checks).

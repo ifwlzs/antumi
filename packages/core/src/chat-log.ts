@@ -2,18 +2,28 @@ import { appendFileSync, mkdirSync, openSync, readFileSync, closeSync, fstatSync
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { z } from 'zod'
-import { ChatReference, ChatImage, ChatItem, ChatOption } from '@antumi/protocol'
+import { ChatReference, ChatImage, ChatItem, ChatOption, AgentKind, ProjectFileTarget } from '@antumi/protocol'
 import type { ChatRecord } from './chat-driver'
 
 const Level = z.enum(['info', 'warning', 'error']).catch('info')
 const Images = z.array(ChatImage).optional()
+// Keep an unreadable proof marked so replay cannot treat it as a legacy message.
+const PhoneFiles = z.object({
+  deviceId: z.string(),
+  pairedAt: z.number(),
+  ref: z.string().optional(),
+  workspace: z.string().min(1),
+  agent: AgentKind,
+  targets: z.array(ProjectFileTarget),
+  sources: z.array(z.object({ project: z.string(), targets: z.array(ProjectFileTarget).min(1) }))
+}).refine(({ targets, sources }) => targets.length > 0 || sources.length > 0).nullable().catch(null).optional()
 const LogLine = z.discriminatedUnion('dir', [
   z.object({ dir: z.literal('receipt'), at: z.number(), ref: z.string() }),
   z.object({ dir: z.literal('undelivered'), at: z.number(), ref: z.string() }),
   z.object({ dir: z.literal('retry'), at: z.number(), noticeId: z.string(), ref: z.string() }),
   // end: the output offset just past this frame's line, so a restart knows where to pick up.
   z.object({ dir: z.literal('in'), at: z.number(), frame: z.unknown(), end: z.number().optional() }),
-  z.object({ dir: z.literal('out'), at: z.number(), frame: z.unknown(), ref: z.string().optional(), images: Images, references: z.array(ChatReference).optional(), strict: z.boolean().optional(), deliveryAttempt: z.string().optional(), literalSlashPrompt: z.boolean().optional() }),
+  z.object({ dir: z.literal('out'), at: z.number(), frame: z.unknown(), ref: z.string().optional(), images: Images, references: z.array(ChatReference).optional(), strict: z.boolean().optional(), dequeue: z.boolean().optional(), phoneFiles: PhoneFiles, deliveryAttempt: z.string().optional(), literalSlashPrompt: z.boolean().optional() }),
   z.object({
     dir: z.literal('note'),
     at: z.number(),
@@ -24,7 +34,7 @@ const LogLine = z.discriminatedUnion('dir', [
     action: z.object({ kind: z.enum(['retryTurn', 'retryCursorTurn']).transform(() => 'retryTurn' as const), userItemId: z.string(), stop: z.boolean().optional(), sync: z.boolean().optional() }).nullable().optional()
   }),
   z.object({ dir: z.literal('option'), at: z.number(), option: ChatOption, value: z.string() }),
-  z.object({ dir: z.literal('queue'), at: z.number(), text: z.string().nullable(), ref: z.string().optional(), images: Images, references: z.array(ChatReference).optional(), release: z.boolean().optional(), held: z.boolean().optional(), before: z.string().optional(), move: z.enum(['up', 'down']).optional(), edit: z.boolean().optional(), deliveryAttempt: z.string().optional(), literalSlashPrompt: z.boolean().optional() }),
+  z.object({ dir: z.literal('queue'), at: z.number(), text: z.string().nullable(), ref: z.string().optional(), images: Images, references: z.array(ChatReference).optional(), release: z.boolean().optional(), held: z.boolean().optional(), before: z.string().optional(), move: z.enum(['up', 'down']).optional(), edit: z.boolean().optional(), phoneFiles: PhoneFiles, deliveryAttempt: z.string().optional(), literalSlashPrompt: z.boolean().optional() }),
   z.object({ dir: z.literal('exit'), at: z.number(), code: z.number().nullable(), stderr: z.string() }),
   z.object({ dir: z.literal('item'), at: z.number(), item: ChatItem }),
   z.object({
@@ -69,15 +79,18 @@ export class ChatLog {
     return new ChatLog(path.join(sessionsRoot, conversationId, 'stages', `${stageId}.jsonl`))
   }
 
-  read(): { records: LoggedRecord[]; end: number } {
+  read(strict = false): { records: LoggedRecord[]; end: number } {
     let text: string
     try {
       text = readFileSync(this.file, 'utf8')
-    } catch {
+    } catch (error) {
+      if (strict && !(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
       return { records: [], end: 0 }
     }
     const records = text.split('\n').flatMap((line) => {
-      const record = line.trim() ? parseChatRecord(line) : null
+      if (!line.trim()) return []
+      const record = parseChatRecord(line)
+      if (strict && !record) throw new Error('Unreadable chat record')
       return record ? [record] : []
     })
     const end = records.reduce((max, record) => (record.dir === 'in' && record.end !== undefined ? Math.max(max, record.end) : max), 0)

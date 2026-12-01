@@ -1,4 +1,4 @@
-import { hasLeadingChatReference, parseQuotes, type ChatReference, type ChatQueued, type FileRewind, type ChatDecision, type ChatImage, type ChatItem, type ChatModel, type ChatOption, type ChatPermissionMode, type ChatTurnActivity, type KnowledgeBase } from '@antumi/protocol'
+import { hasLeadingChatReference, parseQuotes, type AgentKind, type ProjectFileTarget, type ChatReference, type ChatQueued, type FileRewind, type ChatDecision, type ChatImage, type ChatItem, type ChatModel, type ChatOption, type ChatPermissionMode, type ChatTurnActivity, type KnowledgeBase } from '@antumi/protocol'
 import type { AttachmentFile } from './attachment-store'
 import type { ChatItems } from './chat-items'
 import type { UsageReport } from './usage-source'
@@ -8,8 +8,16 @@ export function isLiteralSlashPrompt(text: string, references?: readonly ChatRef
   return hasLeadingChatReference(text, references) || parseQuotes(text).quotes.length > 0
 }
 
-// What happened in a chat stage, in order: a frame from the agent or to it, a note Antumi made,
-// the process ending. A stage's log holds these, and replaying them rebuilds the stage.
+export type PhoneFileProof = {
+  deviceId: string
+  pairedAt: number
+  ref?: string
+  workspace: string
+  agent: AgentKind
+  targets: ProjectFileTarget[]
+  sources: { project: string; targets: ProjectFileTarget[] }[]
+}
+
 export type ChatRecord =
   | { dir: 'receipt'; at: number; ref: string }
   | { dir: 'undelivered'; at: number; ref: string }
@@ -18,7 +26,7 @@ export type ChatRecord =
   // ref names the item an outgoing user message becomes, images what it showed the agent.
   // strict: a message for the running turn alone (ChatHost.steerInto): an agent that refuses it
   // drops it, saying so in a notice named `steer-refused:<ref>`, rather than keep it for the next turn.
-  | { dir: 'out'; at: number; frame: unknown; ref?: string; images?: ChatImage[]; references?: ChatReference[]; strict?: boolean; deliveryAttempt?: string; literalSlashPrompt?: boolean }
+  | { dir: 'out'; at: number; frame: unknown; ref?: string; images?: ChatImage[]; references?: ChatReference[]; strict?: boolean; dequeue?: boolean; deliveryAttempt?: string; literalSlashPrompt?: boolean; phoneFiles?: PhoneFileProof | null }
   | {
       dir: 'note'
       at: number
@@ -33,7 +41,7 @@ export type ChatRecord =
   // that one, or with release lets a held one go; text null alone drops them all.
   // before restores a failed send to its original position without clearing the queue; move
   // reorders without releasing it.
-  | { dir: 'queue'; at: number; text: string | null; ref?: string; images?: ChatImage[]; references?: ChatReference[]; release?: boolean; held?: boolean; before?: string; move?: 'up' | 'down'; edit?: boolean; deliveryAttempt?: string; literalSlashPrompt?: boolean }
+  | { dir: 'queue'; at: number; text: string | null; ref?: string; images?: ChatImage[]; references?: ChatReference[]; release?: boolean; held?: boolean; before?: string; move?: 'up' | 'down'; edit?: boolean; deliveryAttempt?: string; literalSlashPrompt?: boolean; phoneFiles?: PhoneFileProof | null }
   | { dir: 'exit'; at: number; code: number | null; stderr: string }
   // An item as another record showed it: a session run outside Antumi, imported.
   | { dir: 'item'; at: number; item: ChatItem }

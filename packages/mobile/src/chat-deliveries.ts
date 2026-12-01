@@ -1,10 +1,11 @@
-import type { ChatImage, ChatItem, ChatReference } from '@antumi/protocol'
+import type { ChatImage, ChatItem } from '@antumi/protocol'
+import type { DraftReference } from './file-mentions'
 
 export type ChatDelivery = {
   ref: string
   text: string
   images: ChatImage[]
-  references?: ChatReference[]
+  references?: DraftReference[]
   at: number
   phase: 'sending' | 'sent' | 'failed'
   error: string | null
