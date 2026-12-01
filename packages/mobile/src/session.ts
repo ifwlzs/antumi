@@ -49,7 +49,7 @@ import { push, reset, useNavigation, type Route } from './navigation'
 import { reconcileDeliveries, type ChatDelivery } from './chat-deliveries'
 import { requestFailure as failure } from './request-failure'
 import { conversationOnScreen, forgetPush, onPushChanged, pushOwnsAlert, stopPush, syncPush } from './push'
-import { dropCache, loadComputers, loadSettings, phoneKey, readCache, saveComputers, saveSettings, writeCache, type Computer, type Settings } from './storage'
+import { clearFirstFollowups, clearPendingCreation, dropCache, loadComputers, loadFirstFollowups, loadPendingCreation, loadSettings, saveFirstFollowup, savePendingCreation, phoneKey, readCache, saveComputers, saveSettings, writeCache, type Computer, type NewConversationOptions, type PendingNewConversation, type Settings } from './storage'
 
 // The phone's one link to a computer at a time, and what it holds of it. After every connect it
 // reads everything again rather than catching up (docs/MOBILE.md, 断线恢复与冲突).
@@ -79,8 +79,9 @@ type State = {
   usage: AgentUsage[] | null
   // What the user wrote in a chat and has not sent, by conversation.
   drafts: Record<string, Draft>
+  savedFollowups: ReadonlySet<string>
   newProjectPaths: string[] | null
-  firstFileRefs: Record<string, string>
+  pendingNewConversation: PendingNewConversation | null
   deliveries: Record<string, ChatDelivery[]>
   // A short message for the user, shown once.
   notice: string | null
@@ -101,8 +102,9 @@ export const useSession = create<State>()(() => ({
   providers: [],
   usage: null,
   drafts: {},
+  savedFollowups: new Set(),
   newProjectPaths: null,
-  firstFileRefs: {},
+  pendingNewConversation: null,
   deliveries: {},
   notice: null
 }))
@@ -477,11 +479,31 @@ export async function disconnect(): Promise<void> {
 }
 
 async function showCached(computerKey: string, owner: number): Promise<void> {
+  const computer = computerOf()
   const cached = await readCache(computerKey, {
     conversation: (raw) => Conversation.safeParse(raw).data ?? null,
     item: (raw) => ChatItem.safeParse(raw).data ?? null
   })
   if (generation !== owner || useSession.getState().current !== computerKey) return
+  if (computer) {
+    try {
+      const followups = loadFirstFollowups(computer)
+      useSession.setState({ drafts: followups, savedFollowups: new Set(Object.keys(followups)) })
+    } catch { say(t('newConversationRecoveryUnavailable')) }
+    try {
+      const pending = loadPendingCreation(computer)
+      if (pending) {
+        const id = pending.phase ? pending.id : NEW_CONVERSATION_DRAFT
+        useSession.setState((state) => ({
+          pendingNewConversation: pending,
+          ...(pending.phase ? {} : { newProjectPaths: [...pending.options.projectPaths] }),
+          ...(id && (pending.phase === 'submitting' || pending.phase === 'undelivered') && pending.ref
+            ? { deliveries: { ...state.deliveries, [id]: [draftDelivery(pending.draft, pending.ref, 'failed', pending.phase === 'submitting')] } }
+            : id && !state.drafts[id] ? { drafts: withDraft(state.drafts, id, pending.draft) } : {})
+        }))
+      }
+    } catch { say(t('newConversationRecoveryUnavailable')) }
+  }
   useSession.setState({
     conversations: Object.fromEntries(cached.conversations.map((conversation) => [conversation.id, conversation])),
     chats: Object.fromEntries(Object.entries(cached.chats).map(([id, items]) => [id, { items, before: null, truncated: true }]))
@@ -513,7 +535,7 @@ async function connectComputer(computer: Computer, explicit: boolean): Promise<v
   handshake = abort
   if (switching || explicit) attempt = 0
   if (switching) stopBackground()
-  useSession.setState({ current: computerKey, status: 'connecting', ...(switching ? { welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} } : {}) })
+  useSession.setState({ current: computerKey, status: 'connecting', ...(switching ? { welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, savedFollowups: new Set(), newProjectPaths: null, pendingNewConversation: null, deliveries: {} } : {}) })
   if (switching || explicit) startBackgroundConnection()
   if (switching) {
     watched.clear()
@@ -547,7 +569,7 @@ function revoked(computerKey: string): void {
   stopBackground()
   dropCache(computerKey)
   forgetPush(computerKey)
-  useSession.setState({ status: 'revoked', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} })
+  useSession.setState({ status: 'revoked', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, savedFollowups: new Set(), newProjectPaths: null, pendingNewConversation: null, deliveries: {} })
   void updateComputers((computers) => computers.map((each) => each.key === computerKey ? { ...each, paused: 'revoked' } : each)).catch(() => {})
 }
 
@@ -592,6 +614,7 @@ async function connected(link: MobileConnection, computer: Computer): Promise<vo
   })
   link.on('conversations.chatItems', ({ conversationId, items, replaceStage }) => {
     if (connection !== link) return
+    reconcileFirstDelivery(conversationId, items)
     useSession.setState((state) => {
       const chat = state.chats[conversationId]
       if (!chat) return {}
@@ -750,11 +773,49 @@ async function loadUsage(link: MobileConnection): Promise<void> {
   } catch {}
 }
 
+function settleFirstDelivery(id: string, ref: string, status: 'submitted' | 'queued' | 'undelivered', keepDelivery = false): void {
+  const { pendingNewConversation: pending, drafts, deliveries } = useSession.getState()
+  const computer = computerOf()
+  if (!computer || !pending || pending.id !== id || pending.ref !== ref ||
+    (pending.phase !== 'submitting' && pending.phase !== 'undelivered')) return
+  const remaining = (deliveries[id] ?? []).filter((message) => message.ref !== ref)
+  try {
+    if (status !== 'undelivered') {
+      clearPendingCreation(computer)
+      useSession.setState({ pendingNewConversation: null, ...(keepDelivery ? {} : { deliveries: { ...deliveries, [id]: remaining } }) })
+    } else if (drafts[id]) {
+      const refused = { ...pending, phase: 'undelivered' as const }
+      savePendingCreation(computer, refused)
+      useSession.setState({ pendingNewConversation: refused, deliveries: { ...deliveries, [id]: [...remaining, draftDelivery(pending.draft, ref, 'failed')] } })
+      say(t('newConversationDraftExists'))
+    } else {
+      const restored = { ...pending, phase: 'draft' as const, attempt: undefined }
+      savePendingCreation(computer, restored)
+      useSession.setState({ pendingNewConversation: restored, drafts: withDraft(drafts, id, pending.draft), deliveries: { ...deliveries, [id]: remaining } })
+    }
+  } catch { say(t('newConversationRecoveryUnavailable')) }
+}
+
+function reconcileFirstDelivery(id: string, items: readonly ChatItem[], status?: RpcResult<'conversations.watchChat'>['deliveryStatus']): void {
+  const pending = useSession.getState().pendingNewConversation
+  if (!pending?.ref || pending.id !== id || pending.phase !== 'submitting') return
+  const ref = pending.ref
+  if (status && status !== 'uncertain') settleFirstDelivery(id, ref, status)
+  else if (items.some((item) => (item.kind === 'user' && item.id === `u:${ref}` && item.delivery === 'submitted') ||
+    (item.kind === 'state' && item.queue.some((entry) => entry.ref === ref)))) settleFirstDelivery(id, ref, 'submitted')
+}
+
 async function loadChat(id: string): Promise<void> {
   const link = connection
   if (!link) return
-  const page = await link.call('conversations.watchChat', { id, limit: PAGE_LIMIT })
+  const pending = useSession.getState().pendingNewConversation
+  const delivery = pending?.id === id && pending.phase === 'submitting' && pending.ref && pending.attempt &&
+    link.welcome.features.includes('chat-send-attempt') ? { ref: pending.ref, attempt: pending.attempt } : undefined
+  const page = await link.call('conversations.watchChat', { id, limit: PAGE_LIMIT, ...(delivery ? { delivery } : {}) })
   if (connection !== link) return
+  const status = page.deliveryStatus
+  const needsClosure = status === 'undelivered' && link.welcome.features.includes('mobile-first-send-recovery')
+  reconcileFirstDelivery(id, page.items, !needsClosure && useSession.getState().pendingNewConversation === pending ? status : undefined)
   useSession.setState((state) => ({ chats: { ...state.chats, [id]: { items: page.items, before: page.before, truncated: page.truncated ?? false } }, deliveries: { ...state.deliveries, [id]: reconcileDeliveries(state.deliveries[id] ?? [], page.items) } }))
 }
 
@@ -784,6 +845,7 @@ export async function loadOlder(id: string): Promise<void> {
   try {
     const page = await link.call('conversations.chatItems', { id, before: chat.before, limit: PAGE_LIMIT })
     if (connection !== link) return
+    reconcileFirstDelivery(id, page.items)
     useSession.setState((state) => {
       const current = state.chats[id]
       if (!current) return {}
@@ -829,10 +891,40 @@ function withDraft(drafts: State['drafts'], id: string, draft: Draft): State['dr
   return next
 }
 
+function persistFollowup(id: string, draft: Draft): ReadonlySet<string> {
+  const { pendingNewConversation: pending, savedFollowups } = useSession.getState()
+  const computer = computerOf()
+  if (!computer || (!savedFollowups.has(id) && !(pending?.id === id && (pending.phase === 'submitting' || pending.phase === 'undelivered')))) return savedFollowups
+  saveFirstFollowup(computer, id, draft)
+  const saved = new Set(savedFollowups)
+  if (draft.text || draft.images.length) saved.add(id)
+  else saved.delete(id)
+  return saved
+}
+
 // A function of the current draft, so an upload finishing after the chat was left still lands.
 export function setDraft(id: string, change: (draft: Draft) => Draft): boolean {
-  useSession.setState((state) => ({ drafts: withDraft(state.drafts, id, change(state.drafts[id] ?? EMPTY_DRAFT)) }))
-  return true
+  const state = useSession.getState()
+  const previous = state.drafts[id] ?? EMPTY_DRAFT
+  const draft = change(previous)
+  if (draft === previous) return true
+  const pending = state.pendingNewConversation
+  const computer = computerOf()
+  if (computer && pending && ((!pending.phase && id === NEW_CONVERSATION_DRAFT) || (pending.phase === 'draft' && id === pending.id))) {
+    const edited = { ...pending, draft }
+    try {
+      const cleared = pending.phase === 'draft' && !draft.text && !draft.images.length
+      if (cleared) clearPendingCreation(computer)
+      else savePendingCreation(computer, edited)
+      useSession.setState({ drafts: withDraft(state.drafts, id, draft), pendingNewConversation: cleared ? null : edited })
+      return true
+    } catch { say(t('newConversationRecoveryUnavailable')); return false }
+  }
+  try {
+    const savedFollowups = persistFollowup(id, draft)
+    useSession.setState({ drafts: withDraft(state.drafts, id, draft), savedFollowups })
+    return true
+  } catch { say(t('newConversationRecoveryUnavailable')); return false }
 }
 
 export function setDraftText(id: string, text: string, before?: DraftSelection, after?: DraftSelection): void {
@@ -915,10 +1007,15 @@ async function prepareDraftSession(link: MobileConnection, id: string): Promise<
 }
 
 export function submitDraft(id: string, first = false): void | Promise<void> {
-  const draft = useSession.getState().drafts[id] ?? EMPTY_DRAFT
+  const { drafts, pendingNewConversation } = useSession.getState()
+  const draft = drafts[id] ?? EMPTY_DRAFT
   if (verifyingDrafts.has(id) || (!draft.text.trim() && !draft.images.length)) return
   if (draft.images.length > MAX_CHAT_IMAGES) { say(t('draftImagesFull', { count: MAX_CHAT_IMAGES })); return }
   if (viewsOnly()) { say(t('viewOnly')); return }
+  if (pendingNewConversation?.id === id && pendingNewConversation.phase === 'submitting') {
+    say(t('firstSendStillUnconfirmed'))
+    return
+  }
   if (!pickedDraftFiles(draft).length) {
     deliverDraft(id, draft, first)
     return
@@ -929,8 +1026,9 @@ export function submitDraft(id: string, first = false): void | Promise<void> {
   const attempt = watchDraftAttempt(id, draft, link, () => workspaceKey(id), () => t('fileMentionWorkspaceChanged'))
   verifyingDrafts.add(id)
   const verify = () => {
-    const { conversations, firstFileRefs } = useSession.getState()
-    return verifyDraftFiles(link, draft, { kind: 'conversation', id }, conversations[id]?.workspacePath, firstFileRefs[id])
+    const { conversations, pendingNewConversation } = useSession.getState()
+    const ref = pendingNewConversation?.id === id && pendingNewConversation.phase === 'draft' ? pendingNewConversation.ref ?? undefined : undefined
+    return verifyDraftFiles(link, draft, { kind: 'conversation', id }, conversations[id]?.workspacePath, ref)
   }
   return (async () => {
     try {
@@ -961,16 +1059,25 @@ function draftDelivery(draft: Draft, ref: string, phase: ChatDelivery['phase'], 
 }
 
 function deliverDraft(id: string, draft: Draft, first: boolean, prepared = false): void {
-  const { current: origin, firstFileRefs } = useSession.getState()
-  const fileRef = (first || pickedDraftFiles(draft).some(({ fileSelection }) => fileSelection?.source)) ? firstFileRefs[id] : undefined
-  if (fileRef && outgoing.has(id)) return
-  const message = draftDelivery(draft, fileRef ?? randomUUID(), 'sending')
+  const { current: origin, pendingNewConversation: pending } = useSession.getState()
+  const creation = pending?.id === id && pending.phase === 'draft' && pending.ref ? pending : null
+  const computer = creation ? computerOf() : null
+  if (creation && (!computer || outgoing.has(id))) return
+  const message = draftDelivery(draft, creation?.ref ?? randomUUID(), 'sending')
   const { text, references } = message
   const link = connection
-  useSession.setState((state) => ({
-    drafts: withDraft(state.drafts, id, EMPTY_DRAFT),
-    deliveries: { ...state.deliveries, [id]: [...(state.deliveries[id] ?? []), message] }
-  }))
+  const showSending = (submitting?: PendingNewConversation) => {
+    const savedFollowups = submitting ? useSession.getState().savedFollowups : persistFollowup(id, EMPTY_DRAFT)
+    useSession.setState((state) => ({
+      drafts: withDraft(state.drafts, id, EMPTY_DRAFT),
+      savedFollowups,
+      deliveries: { ...state.deliveries, [id]: [...(state.deliveries[id] ?? []), message] },
+      ...(submitting ? { pendingNewConversation: submitting } : {})
+    }))
+  }
+  if (!creation) {
+    try { showSending() } catch { say(t('newConversationRecoveryUnavailable')); return }
+  }
   const update = (phase: ChatDelivery['phase'], error: string | null, uncertain = false) => {
     useSession.setState((state) => ({ deliveries: { ...state.deliveries, [id]: reconcileDeliveries((state.deliveries[id] ?? []).map((each) => each.ref === message.ref ? { ...each, phase, error, uncertain } : each), state.chats[id]?.items ?? []) } }))
   }
@@ -989,20 +1096,24 @@ function deliverDraft(id: string, draft: Draft, first: boolean, prepared = false
       if (files.length && (!current || !supportsFileVerification(link.welcome.features) || selections.length !== files.length)) {
         throw new Error(t('fileMentionVerifyUnknown'))
       }
+      if (creation && computer) {
+        if (useSession.getState().drafts[id] !== draft || useSession.getState().pendingNewConversation !== creation) return
+        const stored = { ...creation, phase: 'submitting' as const, attempt: randomUUID(), draft }
+        try { savePendingCreation(computer, stored) } catch { say(t('newConversationRecoveryUnavailable')); return }
+        showSending(stored)
+      }
       submitting = true
+      const attempt = creation ? useSession.getState().pendingNewConversation?.attempt : undefined
       await link.call('conversations.send', {
-        id, ref: message.ref, text: message.text, images: message.images.map((image) => image.id), ...(!first && !fileRef ? { queue: true } : {}),
+        id, ref: message.ref, text: message.text, images: message.images.map((image) => image.id), ...(!first && !creation ? { queue: true } : {}),
+        ...(attempt && link.welcome.features.includes('chat-send-attempt') ? { deliveryAttempt: attempt } : {}),
         ...(message.references?.length && link.welcome.features.includes('chat-references') ? {
           references: message.references.map(({ start, end, target }) => ({ start, end, target }))
         } : {}),
         ...(selections.length && current ? { projectFileVerification: { workspace: current.workspacePath, selections } } : {})
       })
       if (useSession.getState().current === origin) {
-        if (fileRef) useSession.setState(({ firstFileRefs }) => {
-          const next = { ...firstFileRefs }
-          delete next[id]
-          return { firstFileRefs: next }
-        })
+        if (creation) settleFirstDelivery(id, message.ref, 'submitted', true)
         update('sent', null)
       }
     } catch (error) {
@@ -1011,15 +1122,14 @@ function deliverDraft(id: string, draft: Draft, first: boolean, prepared = false
       const reason = error instanceof RpcError ? error.reason : null
       const status = reason === 'mobile-project-not-recent' ? 'outside' : reason?.startsWith('project-file-') ? reason.slice('project-file-'.length) : null
       const issue = status ? fileVerificationIssue(status) : failure(error)
+      if (creation && !submitting) { say(issue); return }
       update('failed', issue, uncertain)
-      if ((link || first) && !uncertain) {
+      if (creation && !uncertain) {
+        settleFirstDelivery(id, message.ref, 'undelivered')
         say(issue)
-        if ((first || fileRef) && !useSession.getState().drafts[id]) {
-          setDraft(id, () => draft)
-          useSession.setState((state) => ({
-            deliveries: { ...state.deliveries, [id]: (state.deliveries[id] ?? []).filter(({ ref }) => ref !== message.ref) }
-          }))
-        } else restoreDelivery(id, message.ref)
+      } else if ((link || first) && !uncertain) {
+        say(issue)
+        restoreDelivery(id, message.ref)
       }
     }
   }
@@ -1033,6 +1143,11 @@ export function restoreDelivery(id: string, ref: string): void {
   const pending = deliveries[id] ?? []
   const message = pending.find((each) => each.ref === ref && each.phase === 'failed' && !each.uncertain)
   if (!message) return
+  const first = useSession.getState().pendingNewConversation
+  if (first?.id === id && first.ref === ref) {
+    settleFirstDelivery(id, ref, 'undelivered')
+    return
+  }
   const draft = drafts[id] ?? EMPTY_DRAFT
   const images = [...new Map([...draft.images, ...message.images].map((image) => [image.id, image])).values()]
   if (images.length > MAX_CHAT_IMAGES) { say(t('restoreImagesFull')); return }
@@ -1050,12 +1165,25 @@ export async function synchronizeDelivery(id: string, ref: string): Promise<void
   if (!link) { say(t('offline')); return }
   try {
     await loadChat(id)
+    const pending = useSession.getState().pendingNewConversation
+    if (connection === link && pending?.id === id && pending.ref === ref && pending.attempt && pending.phase === 'submitting') {
+      if (link.welcome.features.includes('mobile-first-send-recovery') && canOperate()) {
+        const { status } = await link.call('conversations.recoverFirstSend', { id, ref, attempt: pending.attempt })
+        if (connection !== link || useSession.getState().pendingNewConversation !== pending) return
+        if (status !== 'uncertain') {
+          settleFirstDelivery(id, ref, status)
+          return
+        }
+        say(t('firstSendStillUnconfirmed'))
+      } else if (!link.welcome.features.includes('mobile-first-send-recovery')) say(t('firstSendRecoveryUpgrade'))
+    }
     while (connection === link) {
       const { chats, deliveries } = useSession.getState()
       const delivery = deliveries[id]?.find((entry) => entry.ref === ref)
       if (!delivery) return
       const item = chats[id]?.items.find((entry) => entry.kind === 'user' && entry.id === `u:${ref}`)
       if (item?.kind === 'user' && item.delivery === 'undelivered') {
+        if (useSession.getState().pendingNewConversation?.ref === ref) return
         useSession.setState((state) => ({ deliveries: { ...state.deliveries, [id]: (state.deliveries[id] ?? []).map((entry) => entry.ref === ref ? { ...entry, uncertain: false, error: null } : entry) } }))
         return
       }
@@ -1267,25 +1395,60 @@ export async function handOff(id: string, options: {
   return done !== null
 }
 
-type NewConversationOptions = {
-  agent: AgentKind; projectPaths: readonly string[]; worktree: boolean; permissionMode: ChatPermissionMode
-  model?: string; effort?: string; modelProvider?: string | null
+let creatingConversation: { computer: string | null } | null = null
+
+// A model or effort left out is the agent's own default.
+function createParams(options: NewConversationOptions, requestId?: string, firstMessageRef?: string): RpcParams<'conversations.create'> {
+  return {
+    agent: options.agent, projectPaths: [...options.projectPaths], deferStart: true, allowBypass: true, permissionMode: options.permissionMode,
+    ...(options.modelProvider ? { modelProvider: options.modelProvider } : {}),
+    ...(options.model ? { model: options.model } : {}), ...(options.effort ? { effort: options.effort } : {}),
+    ...(options.worktree ? { worktree: true, ...(firstMessageRef ? { firstMessageRef } : {}) } : {}), ...(requestId ? { requestId } : {})
+  }
 }
 
-let creatingConversation = false
+export function clearLegacyCreation(): void {
+  const { pendingNewConversation: pending, current } = useSession.getState()
+  const computer = computerOf()
+  if (!computer || !pending || pending.id || pending.requestId || creatingConversation?.computer === current) return
+  try {
+    clearPendingCreation(computer)
+    useSession.setState({ pendingNewConversation: null })
+  } catch { say(t('newConversationRecoveryUnavailable')) }
+}
 
 export async function startConversation(options: NewConversationOptions): Promise<string | null> {
   const link = connection
   if (!link) { say(t('offline')); return null }
   if (link.welcome.access !== 'operate') { say(t('viewOnly')); return null }
-  const { drafts, newProjectPaths } = useSession.getState()
+  const { current, drafts, newProjectPaths, pendingNewConversation } = useSession.getState()
+  const computer = computerOf()
+  if (!computer || creatingConversation?.computer === current) return null
+  let pending: PendingNewConversation | null
+  try { pending = pendingNewConversation ?? loadPendingCreation(computer) } catch {
+    say(t('newConversationRecoveryUnavailable'))
+    return null
+  }
+  if (pending?.phase && pending.id) return pending.id
+  const supportsRequest = link.welcome.features.includes('mobile-create-request')
+  if (pending && !pending.id && (!pending.requestId || !supportsRequest)) {
+    say(t(pending.requestId ? 'newConversationRecoveryUpgrade' : 'newConversationLegacyUnknown'))
+    return null
+  }
+  if (pending && JSON.stringify(createParams(pending.options)) !== JSON.stringify(createParams(options))) {
+    say(t('newConversationRetryOriginal'))
+    return null
+  }
   const draft = drafts[NEW_CONVERSATION_DRAFT]
-  if (creatingConversation || !draft?.text.trim()) return null
+  if (!draft?.text.trim()) return null
   if (draft.images.length > MAX_CHAT_IMAGES) { say(t('draftImagesFull', { count: MAX_CHAT_IMAGES })); return null }
   const needsVerification = pickedDraftFiles(draft).length > 0
   if (needsVerification && ((newProjectPaths && JSON.stringify(newProjectPaths) !== JSON.stringify(options.projectPaths)) ||
     hasOutOfScopeDraftFiles(draft, options.projectPaths))) { say(t('fileMentionProjectChanged')); return null }
-  creatingConversation = true
+  const creation = { computer: current }
+  creatingConversation = creation
+  const sameComputer = () => useSession.getState().current === current && computerOf()?.pairedAt === computer.pairedAt && useSession.getState().status !== 'revoked'
+  let awaitingCreate = false
   const attempt = watchDraftAttempt(NEW_CONVERSATION_DRAFT, draft, link,
     () => JSON.stringify(useSession.getState().newProjectPaths ?? options.projectPaths), () => t('fileMentionProjectChanged'))
   let checkout: ReturnType<typeof watchDraftAttempt> | undefined
@@ -1295,27 +1458,48 @@ export async function startConversation(options: NewConversationOptions): Promis
       if (!attempt.active()) return null
       if (issue) { say(issue); return null }
     }
-    const firstMessageRef = options.worktree && needsVerification ? randomUUID() : undefined
-    const { projectPaths, modelProvider, ...choices } = options
-    const created = await link.call('conversations.create', {
-      ...choices, projectPaths: [...projectPaths], deferStart: true, allowBypass: true,
-      ...(modelProvider ? { modelProvider } : {}),
-      ...(firstMessageRef ? { firstMessageRef } : {})
-    })
+    if (!pending) {
+      pending = { requestId: supportsRequest ? randomUUID() : null, ref: randomUUID(), options, draft }
+      savePendingCreation(computer, pending)
+      if (!sameComputer()) return null
+      useSession.setState({ pendingNewConversation: pending })
+      if (!attempt.active()) {
+        clearPendingCreation(computer)
+        useSession.setState({ pendingNewConversation: null })
+        return null
+      }
+    }
     if (!attempt.active()) return null
-    useSession.setState((state) => ({ conversations: { ...state.conversations, [created.id]: created } }))
-    const transferDraft = (message: Draft) => {
-      const { [NEW_CONVERSATION_DRAFT]: _first, ...remaining } = useSession.getState().drafts
-      useSession.setState((state) => ({
-        drafts: { ...remaining, [created.id]: message },
-        ...(firstMessageRef ? { firstFileRefs: { ...state.firstFileRefs, [created.id]: firstMessageRef } } : {})
-      }))
+    const createdId = pending.id
+    awaitingCreate = !createdId
+    const created = createdId
+      ? useSession.getState().conversations[createdId] ?? await link.call('conversations.get', { id: createdId })
+      : await link.call('conversations.create', createParams(pending.options, pending.requestId ?? undefined, pending.ref ?? undefined))
+    awaitingCreate = false
+    if (!sameComputer()) return null
+    pending = { ...pending, ...useSession.getState().pendingNewConversation, id: created.id }
+    savePendingCreation(computer, pending)
+    useSession.setState((state) => ({
+      pendingNewConversation: pending,
+      conversations: { ...state.conversations, [created.id]: state.conversations[created.id] ?? created }
+    }))
+    if (!attempt.active()) return null
+    const transferDraft = (message: Draft): boolean => {
+      const currentDrafts = useSession.getState().drafts
+      if (currentDrafts[created.id]) { say(t('newConversationDraftExists')); return false }
+      if (!pending) return false
+      const transferred = { ...pending, ref: pending.ref ?? randomUUID(), phase: 'draft' as const, draft: message }
+      savePendingCreation(computer, transferred)
+      const { [NEW_CONVERSATION_DRAFT]: _first, ...remaining } = currentDrafts
+      useSession.setState({ drafts: { ...remaining, [created.id]: message }, pendingNewConversation: transferred })
+      return true
     }
     if (!needsVerification) {
-      transferDraft(draft)
+      if (!transferDraft(draft)) return null
       submitDraft(created.id, true)
       return created.id
     }
+
     const startingWorkspace = workspaceKey(created.id)
     let startError: unknown
     try { await prepareDraftSession(link, created.id) } catch (error) { startError = error }
@@ -1325,23 +1509,32 @@ export async function startConversation(options: NewConversationOptions): Promis
     const firstDraft = firstMessageDraft(draft, options.projectPaths, ready.workspacePath, ready.agent, ready.projectPaths)
     if (startError) {
       say(failure(startError))
-      transferDraft(firstDraft)
-      return created.id
+      return transferDraft(firstDraft) ? created.id : null
     }
     checkout = watchDraftAttempt(NEW_CONVERSATION_DRAFT, draft, link, () => workspaceKey(created.id), () => t('fileMentionWorkspaceChanged'))
-    const issue = await verifyDraftFiles(link, firstDraft, { kind: 'conversation', id: created.id }, ready.workspacePath, firstMessageRef)
+    const issue = await verifyDraftFiles(link, firstDraft, { kind: 'conversation', id: created.id }, ready.workspacePath, pending.ref ?? undefined)
     if (!attempt.active() || !checkout.active()) return null
     if (issue) { say(issue); return null }
-    transferDraft(firstDraft)
+    if (!transferDraft(firstDraft)) return null
     deliverDraft(created.id, firstDraft, true, true)
     return created.id
   } catch (error) {
-    if (attempt.active()) say(failure(error))
+    if (!sameComputer()) return null
+    const refused = error instanceof RpcError && error.code !== RPC_ERROR.internal && error.reason !== 'mobile-create-result-unknown'
+    const deleted = refused && pending?.id && error.reason === 'conversation-not-found'
+    if ((awaitingCreate && refused && error.reason !== 'mobile-create-request-conflict') || deleted) {
+      try {
+        clearPendingCreation(computer)
+        useSession.setState({ pendingNewConversation: null })
+      } catch { say(t('newConversationRecoveryUnavailable')); return null }
+    }
+    if (awaitingCreate && !refused) say(t(pending?.requestId ? 'newConversationCreateUnknown' : 'newConversationLegacyUnknown'))
+    else if (attempt.active()) say(failure(error))
     return null
   } finally {
     attempt.stop()
     checkout?.stop()
-    creatingConversation = false
+    if (creatingConversation === creation) creatingConversation = null
   }
 }
 
@@ -1435,7 +1628,7 @@ export async function pair(text: string, onCode: (code: string) => void, route: 
     void updateComputers((computers) => [computer, ...computers.filter((each) => each.key !== code.key)]).catch(() => say(t('settingsSaveFailed')))
     watched.clear()
     opened.length = 0
-    useSession.setState({ current: code.key, status: 'connecting', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} })
+    useSession.setState({ current: code.key, status: 'connecting', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, savedFollowups: new Set(), newProjectPaths: null, pendingNewConversation: null, deliveries: {} })
     startBackgroundConnection()
     if (mayConnect()) void connected(link, computer)
     else {
@@ -1470,6 +1663,7 @@ export async function forget(computerKey: string): Promise<void> {
   if (forgetting.has(computerKey)) return
   forgetting.add(computerKey)
   const current = useSession.getState().current === computerKey
+  const forgotten = useSession.getState().computers.find((computer) => computer.key === computerKey)
   if (pairing?.computer === computerKey) pairing.cancel()
   // Keep the old transport only long enough to unregister on the computer.
   const link = current ? detachLink() : null
@@ -1480,12 +1674,16 @@ export async function forget(computerKey: string): Promise<void> {
     clearConversationNotices(computerKey)
     if (current) {
       stopBackground()
-      useSession.setState({ current: null, status: 'idle', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, newProjectPaths: null, firstFileRefs: {}, deliveries: {} })
+      useSession.setState({ current: null, status: 'idle', welcome: null, conversations: {}, tasks: {}, chats: {}, providers: [], usage: null, drafts: {}, savedFollowups: new Set(), newProjectPaths: null, pendingNewConversation: null, deliveries: {} })
     }
     const saved = updateComputers((computers) => computers.filter((each) => each.key !== computerKey))
     try {
       forgetPush(computerKey)
       dropCache(computerKey)
+      if (forgotten) {
+        clearPendingCreation(forgotten)
+        clearFirstFollowups(forgotten)
+      }
     } finally {
       await saved
     }

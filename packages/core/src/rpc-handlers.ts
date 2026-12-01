@@ -415,6 +415,7 @@ export function createRpcHandlers(
     }
     return conversationId ? userActed(conversationId, () => service.resumeChat(id, allowBypass, true)) : service.resumeChat(id, allowBypass, true)
   }
+  const mobileSendsInFlight = new Set<string>()
   const sendUserMessage = ({ id, text, images, queue, steer, ref, references, deliveryAttempt }: RpcParsedParams<'conversations.send'>, beforeSend?: () => void | Promise<void>, phoneFiles?: PhoneFileProof) => {
     notChannel(id)
     let repair: ReturnType<NonNullable<typeof sources.automatic>['beforeUserReply']>
@@ -888,21 +889,28 @@ export function createRpcHandlers(
       return { owns: await conversationOwnsProcess((params) => sessions.request('processUnder', params), id, pid, stageId) }
     },
     'conversations.helper': ({ id }) => conversations.helper(id),
-    'conversations.create': (options, connection) => {
+    'conversations.create': ({ requestId, ...options }, connection) => {
       const { agent, projectPaths, worktree, branch, allowBypass, permissionMode, model, effort, deferStart, deferWorkspace, helperOf, modelProvider, profileId, account, firstMessageRef } = options
       if (connection.mobile && (helperOf || profileId)) throw new Rejection('mobile-project-not-recent', 'pick a recent project')
-      if (firstMessageRef && (!connection.mobile || !worktree || !deferStart || deferWorkspace || branch)) {
-        throw new Rejection('invalid-params', 'Original project files require a deferred phone chat in a new worktree.')
+      const create = (id?: string, request?: { deviceId: string; requestId: string }) => {
+        if (firstMessageRef && (!connection.mobile || !worktree || !deferStart || deferWorkspace || branch)) {
+          throw new Rejection('invalid-params', 'Original project files require a deferred phone chat in a new worktree.')
+        }
+        requireRecentForPhone(connection, projectPaths)
+        const profile = profileId ? profileService().get(profileId) : undefined
+        if (profile && (profile.agent !== agent || helperOf)) throw new Rejection('invalid-params', '智能体配置与会话不匹配')
+        const firstFile = firstMessageRef && connection.mobile ? {
+          ref: firstMessageRef, deviceId: connection.mobile.deviceId, pairedAt: mobileService().operatingPairing(connection.mobile.deviceId)
+        } : undefined
+        return conversations.create(agent, projectPaths, allowBypass, { permissionMode: profile?.capability === 'readOnly' ? agentDescriptor(agent).readOnlyMode : permissionMode,
+          model: model ?? profile?.model ?? undefined, effort: effort ?? profile?.effort ?? undefined, worktree, branch, deferStart, deferWorkspace, helperOf,
+          modelProvider: profile?.modelProvider ?? modelProvider, profile, ...(account ? { account } : {}) }, null, id, null, null, request, firstFile)
       }
-      requireRecentForPhone(connection, projectPaths)
-      const profile = profileId ? profileService().get(profileId) : undefined
-      if (profile && (profile.agent !== agent || helperOf)) throw new Rejection('invalid-params', '智能体配置与会话不匹配')
-      const firstFile = firstMessageRef && connection.mobile ? {
-        ref: firstMessageRef, deviceId: connection.mobile.deviceId, pairedAt: mobileService().operatingPairing(connection.mobile.deviceId)
-      } : undefined
-      return conversations.create(agent, projectPaths, allowBypass, { permissionMode: profile?.capability === 'readOnly' ? agentDescriptor(agent).readOnlyMode : permissionMode,
-        model: model ?? profile?.model ?? undefined, effort: effort ?? profile?.effort ?? undefined, worktree, branch, deferStart, deferWorkspace, helperOf,
-        modelProvider: profile?.modelProvider ?? modelProvider, profile, ...(account ? { account } : {}) }, null, undefined, null, null, firstFile)
+      if (!requestId) return create()
+      if (!connection.mobile || !deferStart || branch) throw new Rejection('invalid-params', 'Creation requests require a deferred phone chat.')
+      const { deviceId } = connection.mobile
+      const request = { deviceId, requestId }
+      return conversations.createForPhone(request, JSON.stringify(options), (id) => create(id, request))
     },
     'conversations.searchProjectFiles': ({ scope, query }, connection) => searchScopedFiles(scopedProjects(scope, connection).roots, query),
     'conversations.validateProjectFiles': async ({ scope, workspace, firstMessage, targets }, connection) => {
@@ -983,8 +991,8 @@ export function createRpcHandlers(
       await conversations.setOption(id, option, value)
       return OK
     },
-    'conversations.send': (params, connection) => {
-      const { id } = params
+    'conversations.send': async (params, connection) => {
+      const { id, ref, deliveryAttempt } = params
       const check = () => {
         const { taskId } = conversations.get(id)
         if (taskId && service.isLaunching(taskId) && service.get(taskId).sourceInvestigationConversationId === id) {
@@ -996,7 +1004,20 @@ export function createRpcHandlers(
       if (!connection.mobile) return sendUserMessage(params, check)
       const proof = params.projectFileVerification || params.references?.some(({ target }) => target.kind === 'file' || target.kind === 'directory')
         ? phoneFileProof(params, connection.mobile.deviceId) : undefined
-      return sendUserMessage(params, check, proof)
+      if (!ref) return sendUserMessage(params, check, proof)
+      const key = id + '/' + ref
+      // Reserve before any send can await preparation, including an older phone's request.
+      conversations.rejectClosedMobileSend(id, ref, deliveryAttempt)
+      if (mobileSendsInFlight.has(key)) throw new Rejection('delivery-uncertain', 'A send with this reference is already in progress.')
+      mobileSendsInFlight.add(key)
+      try { return await sendUserMessage(params, check, proof) }
+      finally { mobileSendsInFlight.delete(key) }
+    },
+    'conversations.recoverFirstSend': ({ id, ref, attempt }) => {
+      guardChatChanges(id)
+      if (mobileSendsInFlight.has(id + '/' + ref)) return { status: 'uncertain' }
+      // With no send in flight, the persistent closure also prevents a late request from starting.
+      return { status: conversations.closeUnsubmittedFirstSend(id, ref, attempt) }
     },
     'conversations.moveQueued': ({ id, ref, direction }) => { notChannel(id); conversations.moveQueued(id, ref, direction); return OK },
     'conversations.cancelQueued': ({ id, ref, requireQueued }) => { notChannel(id); conversations.cancelQueued(id, ref, requireQueued); return OK },

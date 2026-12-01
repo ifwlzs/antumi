@@ -17,7 +17,7 @@ const native = String.raw`
   export const View = ({ children }) => createElement('div', {}, children)
   export const Text = ({ children }) => createElement('span', {}, children)
   export const ScrollView = View
-  export const FlatList = () => null
+  export const FlatList = ({ data, renderItem }) => window.recoveryFixture ? data.map((item) => createElement('div', { key: item.key }, renderItem({ item }))) : null
   export const ActivityIndicator = () => null
   export const Pressable = ({ children, accessibilityLabel, disabled, onPress }) => createElement('button',
     { 'aria-label': accessibilityLabel, disabled, onClick: onPress, onMouseDown: (event) => event.preventDefault() }, children)
@@ -113,7 +113,7 @@ const rpc = String.raw`
   export class MobileConnectError extends Error {}
   export async function connectMobile() {
     return {
-      welcome: { access: 'operate', features: ['mobile-file-mentions', 'mobile-file-identity', 'mobile-file-send-verification', 'chat-references', 'mobile-task-chat-resume', 'chat-send-attempt'] },
+      welcome: { access: 'operate', features: ['mobile-file-mentions', 'mobile-file-identity', 'mobile-file-send-verification', 'chat-references', 'mobile-task-chat-resume', 'chat-send-attempt', 'mobile-first-send-recovery'] },
       on: () => () => {}, closed: new Promise(() => {}),
       async call(method, params) {
         window.trace.push({ method, params })
@@ -136,6 +136,7 @@ const rpc = String.raw`
         }
         if (method === 'tasks.resumeChat') return { id: params.id, status: 'running', conversationId: id }
         if (method === 'conversations.watchChat') return { items: [], before: null, truncated: false }
+        if (method === 'conversations.recoverFirstSend') return { status: 'undelivered' }
         if (method === 'conversations.send') return { ok: true }
         return []
       }
@@ -152,6 +153,12 @@ const rpcModules = {
     }]
     export const loadSettings = async () => ({ lock: false, backgroundConnection: false, conversationAlerts: false })
     export const readCache = async () => ({ conversations: [], chats: {} })
+    export const loadPendingCreation = () => window.recoveryFixture?.pending ?? null
+    export const clearPendingCreation = () => { if (window.recoveryFixture) window.recoveryFixture.pending = null }
+    export const savePendingCreation = (computer, pending) => { if (window.recoveryFixture) window.recoveryFixture.pending = pending }
+    export const loadFirstFollowups = () => window.recoveryFixture?.drafts ?? {}
+    export const saveFirstFollowup = (_computer, id, draft) => { if (window.recoveryFixture) window.recoveryFixture.drafts[id] = draft }
+    export const clearFirstFollowups = () => {}
     export const dropCache = () => {}, saveComputers = async () => {}, saveSettings = async () => {}, writeCache = async () => {}
   `,
   './android-connection': 'export const androidNotices = {}, backgroundService = { listen() {}, available: false }, scheduleLink = undefined',
@@ -177,8 +184,8 @@ const modules = {
   '../components/pickers': "import { Pressable } from 'react-native'; export const useStartChoices = () => ({ projects: ['/source', '/extra'], project: '/source', agents: ['codex'], agent: 'codex' }); export const useStartOptions = () => ({ mode: 'ask', picked: {} }); export const ProjectsSheet = ({ onChange, onClose }) => <><Pressable accessibilityLabel='Select extra only' onPress={() => onChange(['/extra'])}/><Pressable accessibilityLabel='Close projects' onPress={onClose}/></>;\n" + none('AgentPicker StartOptionsGroup modelText ProviderChoice')
 }
 
-it.skipIf(!process.env.ANTUMI_CHROMIUM).each(['search', 'project changed', 'repeated text', 'selection first', 'text first', 'stale target'])('uses the Android chat screens (%s)', async (scenario) => {
-  const realSession = ['selection first', 'text first', 'stale target'].includes(scenario)
+it.skipIf(!process.env.ANTUMI_CHROMIUM).each(['search', 'project changed', 'repeated text', 'selection first', 'text first', 'stale target', 'first-send recovery'])('uses the Android chat screens (%s)', async (scenario) => {
+  const realSession = ['selection first', 'text first', 'stale target', 'first-send recovery'].includes(scenario)
   const mocks = realSession ? { ...modules, ...rpcModules } : modules
   const { outputFiles } = await build({
     absWorkingDir: desktop, entryPoints: ['scripts/mobile-file-mentions-fixture.tsx'], bundle: true, write: false, jsx: 'automatic',
@@ -207,11 +214,44 @@ it.skipIf(!process.env.ANTUMI_CHROMIUM).each(['search', 'project changed', 'repe
     const waitValue = (value) => page.waitForFunction((expected) => document.querySelector('textarea')?.value === expected, value, { timeout: 3500 })
     if (realSession) {
       await page.waitForFunction(() => Boolean(window.openComposer))
-      await page.evaluate(async (selectionFirst) => {
-        await window.connectFixture()
-        window.selectionFirst = selectionFirst
-      }, scenario === 'selection first')
+      if (scenario !== 'first-send recovery') {
+        await page.evaluate(async (selectionFirst) => {
+          await window.connectFixture()
+          window.selectionFirst = selectionFirst
+        }, scenario === 'selection first')
+      }
       const id = '21d98f36-e912-44ca-b990-bbac0f48895b'
+      if (scenario === 'first-send recovery') {
+        const ref = '78109887-6b5b-4cce-8363-f92cd3c937d2'
+        const attempt = 'e12e2a89-beeb-4fc0-b6c3-bc1a1985696e'
+        await page.evaluate(async ({ id, ref, attempt }) => {
+          window.recoveryFixture = {
+            pending: { id, ref, attempt, phase: 'submitting', draft: { text: 'first fixture prompt', images: [] } },
+            drafts: { [id]: { text: 'independent follow-up', images: [] } }
+          }
+          await window.connectFixture()
+        }, { id, ref, attempt })
+        await visit('plain')
+        await waitValue('independent follow-up')
+        await pick('Sync delivery status')
+        const restore = page.getByRole('button', { name: 'Restore to input', exact: true })
+        await restore.waitFor({ timeout: 3500 })
+        await waitValue('independent follow-up')
+        expect((await calls()).filter(({ method }) => method === 'conversations.recoverFirstSend')).toEqual([
+          { method: 'conversations.recoverFirstSend', params: { id, ref, attempt } }
+        ])
+        expect((await calls()).filter(({ method }) => method === 'conversations.send')).toEqual([])
+        await text.fill('')
+        await restore.click()
+        await waitValue('first fixture prompt')
+        expect((await calls()).filter(({ method }) => method === 'conversations.send')).toEqual([])
+        await pick('Send')
+        await page.waitForFunction(() => window.trace.some(({ method }) => method === 'conversations.send'))
+        const sends = (await calls()).filter(({ method }) => method === 'conversations.send')
+        expect(sends).toMatchObject([{ params: { id, ref, text: 'first fixture prompt' } }])
+        expect((await calls()).filter(({ method }) => method === 'conversations.create')).toEqual([])
+        return
+      }
       if (scenario === 'stale target') {
         for (const mode of ['new', 'plain', 'task']) {
           await visit('away')

@@ -29,6 +29,7 @@ export const MOBILE_METHODS: Partial<Record<RpcMethod, MobileAccess>> = {
   'mobile.setPush': 'view',
   'conversations.respond': 'operate',
   'conversations.send': 'operate',
+  'conversations.recoverFirstSend': 'operate',
   'conversations.cancelQueued': 'operate',
   'conversations.sendQueued': 'operate',
   'conversations.retryTurn': 'operate',

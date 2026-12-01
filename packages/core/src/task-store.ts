@@ -569,6 +569,14 @@ export const MIGRATIONS = [
   `ALTER TABLE conversation_stages ADD COLUMN launch_pending_at INTEGER;`,
   `CREATE TABLE phone_file_origins (
     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, origin TEXT NOT NULL
+  );`,
+  `CREATE TABLE mobile_conversation_creates (
+    device_id TEXT NOT NULL, request_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    options TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_id, request_id)
+  );`,
+  `CREATE TABLE closed_mobile_send_attempts (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    ref TEXT NOT NULL, attempt TEXT NOT NULL, PRIMARY KEY (conversation_id, ref, attempt)
   );`
 ]
 

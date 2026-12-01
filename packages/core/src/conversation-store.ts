@@ -127,6 +127,37 @@ export class ConversationStore {
     return row ? conversation(row) : null
   }
 
+  closeMobileSendAttempt(id: string, ref: string, attempt: string): void {
+    this.db.prepare('INSERT OR IGNORE INTO closed_mobile_send_attempts (conversation_id, ref, attempt) VALUES (?, ?, ?)').run(id, ref, attempt)
+  }
+
+  mobileSendAttemptClosed(id: string, ref: string, attempt?: string): boolean {
+    return Boolean(attempt === undefined
+      ? this.db.prepare('SELECT 1 FROM closed_mobile_send_attempts WHERE conversation_id = ? AND ref = ?').get(id, ref)
+      : this.db.prepare('SELECT 1 FROM closed_mobile_send_attempts WHERE conversation_id = ? AND ref = ? AND attempt = ?').get(id, ref, attempt))
+  }
+
+  reserveMobileCreate(deviceId: string, requestId: string, options: string): { id: string; options: string; committed: boolean } {
+    this.db.prepare(`INSERT OR IGNORE INTO mobile_conversation_creates (device_id, request_id, conversation_id, options)
+      VALUES (?, ?, ?, ?)`).run(deviceId, requestId, randomUUID(), options)
+    const row = this.db.prepare(`SELECT conversation_id AS id, options, committed FROM mobile_conversation_creates
+      WHERE device_id = ? AND request_id = ?`).get(deviceId, requestId)
+    return z.object({ id: z.string(), options: z.string(), committed: z.number().transform(Boolean) }).parse(row)
+  }
+
+  commitMobileCreate(deviceId: string, requestId: string, create: () => Conversation): Conversation {
+    this.db.exec('BEGIN')
+    try {
+      const conversation = create()
+      this.db.prepare('UPDATE mobile_conversation_creates SET committed = 1 WHERE device_id = ? AND request_id = ?').run(deviceId, requestId)
+      this.db.exec('COMMIT')
+      return conversation
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   setPhoneFileOrigin(id: string, origin: PhoneFileOrigin): void {
     this.db.prepare('INSERT INTO phone_file_origins (conversation_id, origin) VALUES (?, ?)').run(id, JSON.stringify(origin))
   }

@@ -185,7 +185,10 @@ async function resolveProjects(projectPaths: readonly string[], taken: readonly 
   return { projects, picked }
 }
 
+type MobileCreate = { deviceId: string; requestId: string }
+
 export class ConversationService {
+  private readonly mobileCreates = new Map<string, Promise<Conversation>>()
   private importHooks: { before(id: string, agent: AgentKind, nativeId: string): Promise<void>; after(id: string): Promise<void> } | null = null
   setImportHooks(hooks: NonNullable<ConversationService['importHooks']>): void { this.importHooks = hooks }
   private delegationStatus: ((id: string) => Conversation['delegation']) | null = null
@@ -732,6 +735,25 @@ export class ConversationService {
   // so a start tried again finds the conversation it already made. start.worktree: it works in a
   // worktree of each project rather than in the project itself. start.unlisted: its projects are
   // not remembered as recent ones.
+  async createForPhone(request: MobileCreate, options: string, create: (id: string) => Promise<Conversation>): Promise<Conversation> {
+    const { id, options: reserved, committed } = this.store.reserveMobileCreate(request.deviceId, request.requestId, options)
+    if (options !== reserved) throw new Rejection('mobile-create-request-conflict', 'The same creation request has different options.')
+    const running = this.mobileCreates.get(id)
+    if (running) return running
+    // Keep the receipt if the user deletes the chat, so an old retry cannot create it again.
+    if (committed) return this.get(id)
+    const pending = create(id)
+    this.mobileCreates.set(id, pending)
+    try {
+      return await pending
+    } catch (error) {
+      if (this.store.get(id)) throw new Rejection('mobile-create-result-unknown', 'The conversation was saved before workspace setup completed.')
+      throw error
+    } finally {
+      this.mobileCreates.delete(id)
+    }
+  }
+
   async create(
     agent: AgentKind,
     projectPaths: readonly string[],
@@ -741,6 +763,7 @@ export class ConversationService {
     id: string = randomUUID(),
     discussion: { id: string; title: string } | null = null,
     squad: { runId: string; readOnly: boolean; referencePaths?: readonly string[] } | null = null,
+    mobileCreate?: MobileCreate,
     firstFile?: PhoneFirstFile
   ): Promise<Conversation> {
     if (start.helperOf) {
@@ -840,7 +863,7 @@ export class ConversationService {
       if (model || effort || start.account) this.store.setChatOptions(id, { [agent]: { model, effort, ...(start.account ? { account: start.account } : {}) } })
       return created
     }
-    const created = save()
+    const created = mobileCreate ? this.store.commitMobileCreate(mobileCreate.deviceId, mobileCreate.requestId, save) : save()
     // The paths as picked, not resolved: the same strings a task stores for them. Not a worktree
     // Antumi laid out for a delegated member (start.unlisted): no one picks that again.
     if (!start.unlisted) this.projects.remember(picked)
@@ -2672,6 +2695,27 @@ export class ConversationService {
       if (receipt !== null) return receipt
     }
     return null
+  }
+
+  rejectClosedMobileSend(id: string, ref: string, attempt?: string): void {
+    if (this.store.mobileSendAttemptClosed(id, ref, attempt)) {
+      throw new Rejection('delivery-attempt-closed', 'This send attempt was closed during recovery.')
+    }
+  }
+
+  closeUnsubmittedFirstSend(id: string, ref: string, attempt: string): NonNullable<ReturnType<typeof chatSendAttempt>> {
+    const conversation = this.own(id)
+    if (conversation.parentConversationId || conversation.squadRunId) throw new Rejection('managed-conversation')
+    for (const stage of this.store.stages(id).reverse()) {
+      let records: LoggedRecord[]
+      try { records = ChatLog.of(this.sessionsRoot, id, stage.id).read(true).records } catch { return 'uncertain' }
+      const status = chatSendAttempt(records, ref, attempt)
+      if (status === 'undelivered') break
+      if (status !== null) return status
+      if (records.some((record) => 'ref' in record && record.ref === ref)) return 'uncertain'
+    }
+    this.store.closeMobileSendAttempt(id, ref, attempt)
+    return 'undelivered'
   }
 
   sendDeliveryStatus(id: string, ref: string, attempt: string): NonNullable<ReturnType<typeof chatSendAttempt>> {

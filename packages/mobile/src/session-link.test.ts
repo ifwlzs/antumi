@@ -46,6 +46,8 @@ vi.mock('./storage', () => ({
   phoneKey: vi.fn(async () => ({})), loadComputers: vi.fn(async () => []), loadSettings: vi.fn(async () => ({ lock: false, backgroundConnection: false, conversationAlerts: false })),
   readCache: vi.fn(async () => ({ conversations: [], chats: {} })), saveComputers: vi.fn(async () => {}), saveSettings: vi.fn(async () => {}),
   dropCache: vi.fn(), writeCache: vi.fn(async () => {}),
+  loadPendingCreation: vi.fn(() => null), savePendingCreation: vi.fn(), clearPendingCreation: vi.fn(),
+  loadFirstFollowups: vi.fn(() => ({})), clearFirstFollowups: vi.fn()
 }))
 
 import { loadComputers, loadSettings, saveComputers } from './storage'
@@ -327,6 +329,85 @@ describe('the first message with a project file', () => {
       await vi.waitFor(() => expect(phone.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({
         id, text: 'Read README', references: [{ start: 5, end: 11, target: { kind: 'file', path: '/project-b/README', relative: 'README' } }]
       })))
+    } finally {
+      await session.disconnect()
+    }
+  })
+
+  it('preserves an unknown legacy create without sending another create on reconnect', async () => {
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.create') throw new Error('connection closed after Core committed')
+      return []
+    })
+    transport.mockResolvedValue(phone.connection)
+    try {
+      await session.connect(computer.key)
+      const options = { agent: 'codex', projectPaths: ['/source/main'], worktree: true, permissionMode: 'ask' } as const
+      const draftId = session.NEW_CONVERSATION_DRAFT
+      session.setDraftText(draftId, 'reply with a fixture word')
+      expect(await session.startConversation(options)).toBeNull()
+      await session.disconnect()
+      await session.connect(computer.key)
+      expect(await session.startConversation(options)).toBeNull()
+      expect(phone.call.mock.calls.filter(([method]) => method === 'conversations.create')).toHaveLength(1)
+      expect(phone.call.mock.calls.filter(([method]) => method === 'conversations.send')).toHaveLength(0)
+      expect(session.useSession.getState().drafts[draftId]?.text).toBe('reply with a fixture word')
+      expect(session.useSession.getState().notice).toMatch(/电脑|computer/)
+    } finally {
+      await session.disconnect()
+    }
+  })
+
+  it.each(['on the current link', 'after reconnecting'])('reuses the created conversation after first-message validation fails %s', async (retry) => {
+    await session.boot()
+    session.useSession.setState({ computers: [{ ...computer, access: 'operate' }] })
+    const phone = link()
+    phone.connection.welcome.access = 'operate'
+    phone.connection.welcome.features.push('chat-references', 'mobile-file-mentions', 'mobile-file-identity', 'mobile-file-send-verification')
+    let validation = 0
+    phone.call.mockImplementation(async (method) => {
+      if (method === 'conversations.validateProjectFiles') return { status: ['valid', 'valid', 'changed', 'valid', 'valid', 'valid'][validation++] ?? 'valid' }
+      if (method === 'conversations.create') return created
+      if (method === 'conversations.continue') return { ...created, sessionId: 'running', chat: { turn: 'idle' } }
+      if (method === 'conversations.send') return { ok: true }
+      return []
+    })
+    transport.mockResolvedValue(phone.connection)
+    try {
+      await session.connect(computer.key)
+      const draftId = session.NEW_CONVERSATION_DRAFT
+      session.setDraftText(draftId, 'Read @file please')
+      session.pickDraftFile(draftId, 'Read @file please', { start: 5, end: 10, query: 'file' }, source, 'codex', '/source/main')
+      const options = { agent: 'codex', projectPaths: ['/source/main', '/source/extra'], worktree: true, permissionMode: 'ask' } as const
+      expect(await session.startConversation(options)).toBeNull()
+      expect(phone.call.mock.calls.filter(([method]) => method === 'conversations.create')).toHaveLength(1)
+      expect(phone.call.mock.calls.filter(([method]) => method === 'conversations.continue')).toHaveLength(1)
+      const retried = retry === 'after reconnecting' ? link() : phone
+      if (retried !== phone) {
+        retried.connection.welcome.access = 'operate'
+        retried.connection.welcome.features.push(...phone.connection.welcome.features)
+        retried.call.mockImplementation(async (method) => {
+          if (method === 'conversations.validateProjectFiles') return { status: 'valid' }
+          if (method === 'conversations.get') return { ...created, sessionId: 'running', chat: { turn: 'idle' } }
+          if (method === 'conversations.send') return { ok: true }
+          return []
+        })
+        await session.disconnect()
+        transport.mockResolvedValue(retried.connection)
+        await session.connect(computer.key)
+        await session.refresh()
+        expect(session.useSession.getState().conversations[created.id]).toBeUndefined()
+      }
+      session.setDraftText(draftId, 'Please read file now')
+      expect(await session.startConversation(options)).toBe(created.id)
+      await vi.waitFor(() => expect(retried.call.mock.calls.filter(([method]) => method === 'conversations.send')).toHaveLength(1))
+      expect(retried.call.mock.calls.filter(([method]) => method === 'conversations.create')).toHaveLength(retried === phone ? 1 : 0)
+      expect(retried.call.mock.calls.filter(([method]) => method === 'conversations.continue')).toHaveLength(retried === phone ? 1 : 0)
+      expect(retried.call).toHaveBeenCalledWith('conversations.send', expect.objectContaining({ id: created.id, text: 'Please read file now' }))
     } finally {
       await session.disconnect()
     }

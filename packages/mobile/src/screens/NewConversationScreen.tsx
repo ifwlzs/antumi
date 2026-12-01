@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native'
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native'
 import { ArrowUp, Folder, GitBranch } from 'lucide-react-native'
 import { AgentPicker, ProjectsSheet, StartOptionsGroup, modelText, useStartChoices, useStartOptions } from '../components/pickers'
 import { FileMentionInput } from '../components/FileMentionInput'
@@ -10,7 +10,7 @@ import { t } from '../i18n'
 import { folderName } from '../labels'
 import { pop, push, useNavigation } from '../navigation'
 import { exhaustedText } from '../quota-text'
-import { isGitProject, NEW_CONVERSATION_DRAFT, startConversation, useSession } from '../session'
+import { clearLegacyCreation, isGitProject, NEW_CONVERSATION_DRAFT, startConversation, useSession } from '../session'
 import { radius, space, type, useTheme } from '../theme'
 
 // The message box leads, with where it runs and the send button inside it, as in a chat; the agent
@@ -30,6 +30,9 @@ export function NewConversationScreen() {
   const [git, setGit] = useState<Record<string, boolean>>({})
   const draft = useSession((state) => state.drafts[NEW_CONVERSATION_DRAFT])
   const text = draft?.text ?? ''
+  const pending = useSession((state) => state.pendingNewConversation)
+  const transferred = pending?.phase && pending.id ? pending.id : null
+  const legacyUnknown = pending && !pending.id && !pending.requestId
   const projectConflict = draft ? hasOutOfScopeDraftFiles(draft, picked) : false
   useEffect(() => {
     if (text && chosen === null && project) useSession.setState({ newProjectPaths: [project] })
@@ -51,9 +54,9 @@ export function NewConversationScreen() {
   }, [unasked])
   // Core lays out a worktree of every project, so each must be a git repo.
   const worktreeOffered = picked.length > 0 && picked.every((path) => git[path] !== false)
-  const ready = primary !== null && agent !== null && options !== null && text.trim() !== '' && !busy && !projectConflict
-  const start = async () => {
-    const settings = ready && agent && options ? {
+  const ready = primary !== null && agent !== null && options !== null && text.trim() !== '' && !busy && !projectConflict && !legacyUnknown
+  const start = async (retry = false) => {
+    const settings = retry ? pending?.options : ready && agent && options ? {
       agent, projectPaths: picked, worktree: worktree && worktreeOffered,
       permissionMode: options.mode, ...options.picked
     } : null
@@ -61,6 +64,7 @@ export function NewConversationScreen() {
     confirmTap()
     setBusy(true)
     const route = useNavigation.getState().stack.at(-1)
+    if (retry) useSession.setState({ newProjectPaths: [...settings.projectPaths] })
     const id = await startConversation(settings)
     setBusy(false)
     if (id && useNavigation.getState().stack.at(-1) === route) {
@@ -68,7 +72,14 @@ export function NewConversationScreen() {
       push({ name: 'chat', id })
     }
   }
-  if (projects?.length === 0) {
+  if (transferred) {
+    return <Screen title={t('newConversation')} onBack={() => pop()}>
+      <Pressable accessibilityRole="button" onPress={() => { pop(); push({ name: 'chat', id: transferred }) }}>
+        <Text style={[type.body, { color: theme.accent }]}>{t('openConversation')}</Text>
+      </Pressable>
+    </Screen>
+  }
+  if (projects?.length === 0 && !pending) {
     return <Screen title={t('newConversation')} onBack={() => pop()}><EmptyState icon={Folder} title={t('noRecentProjects')} /></Screen>
   }
   return (
@@ -98,6 +109,14 @@ export function NewConversationScreen() {
           </Pressable>
         </View>
       </View>
+      {legacyUnknown ? <View style={styles.recovery}>
+        <Muted>{t('newConversationLegacyUnknown')}</Muted>
+        <Pressable accessibilityRole="button" disabled={busy} onPress={() => Alert.alert(t('newConversationClearCreate'), t('newConversationClearCreateConfirm'), [
+          { text: t('back'), style: 'cancel' }, { text: t('newConversationClearCreate'), onPress: clearLegacyCreation }
+        ])}><Text style={[type.caption, { color: theme.accent }]}>{t('newConversationClearCreate')}</Text></Pressable>
+      </View> : pending ? <Pressable accessibilityRole="button" disabled={busy || !text.trim()} onPress={() => void start(true)}>
+        <Text style={[type.caption, { color: theme.accent }]}>{t('newConversationRetry')}</Text>
+      </Pressable> : null}
       {worktree && worktreeOffered ? <Muted>{t(picked.length > 1 ? 'worktreesHint' : 'worktreeHint')}</Muted> : null}
       {worktree && !worktreeOffered ? <Muted>{t('worktreeNeedsGit')}</Muted> : null}
       <AgentPicker title={t('agent')} agents={agents} agent={agent} onPick={setAgent} failed={agentsFailed} onRetry={retryAgents} />
@@ -111,6 +130,7 @@ export function NewConversationScreen() {
 const styles = StyleSheet.create({
   composer: { borderRadius: radius.xl, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm, gap: space.sm },
   input: { minHeight: 96, maxHeight: 220, textAlignVertical: 'top', paddingHorizontal: space.xs, paddingVertical: 0 },
+  recovery: { gap: space.xs },
   bar: { flexDirection: 'row', alignItems: 'center', gap: space.sm },
   send: { width: 36, height: 36, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center', marginLeft: 'auto' }
 })
